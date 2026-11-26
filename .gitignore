@@ -1,0 +1,9 @@
+.env
+.env.*
+credentials*
+*.key
+.DS_Store
+__pycache__/
+*.pyc
+sandbox/
+tasks/*/arm_repo/
