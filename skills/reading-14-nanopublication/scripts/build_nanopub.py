@@ -14,10 +14,13 @@ from pathlib import Path
 from typing import Any
 
 DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)\b")
+ARXIV_RE = re.compile(r"\barXiv:\s*(\d{4}\.\d{4,5}(?:v\d+)?)\b", re.I)
 YEAR_RE = re.compile(r"\b(19\d{2}|20[0-3]\d)\b")
-CITE_CUE_RE = re.compile(r"(\[\d+\]|\([A-Z][A-Za-z-]+(?:\s+et\s+al\.)?,\s*\d{4}[a-z]?\)|et\s+al\.|argues?\s+that|showed\s+that)")
+CITE_CUE_RE = re.compile(
+    r"(\[\d+\]|\([A-Z][A-Za-z-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z-]+|\s+et\s+al\.)?,\s*\d{4}[a-z]?(?:;\s*[^)]{3,80})?\)|[A-Z][A-Za-z-]+\s+et\s+al\.(?:\s*\(\d{4}[a-z]?\))?|et\s+al\.|argues?\s+that|showed\s+that)"
+)
 CLAIM_VERB_RE = re.compile(
-    r"\b(increases?|decreases?|reduces?|improves?|outperforms?|causes?|inhibits?|correlates?\s+with|demonstrates?|shows?|indicates?|achieves?|requires?)\b|增加|降低|提高|优于|表明|证明|导致",
+    r"(\b(?:increases?|decreases?|reduces?|improves?|outperforms?|causes?|inhibits?|correlates?\s+with|demonstrates?|shows?|indicates?|achieves?|requires?)\b|增加|降低|提高|优于|表明|证明|导致)",
     re.I,
 )
 SPLIT_CLAUSE_RE = re.compile(r"\s+(?:whereas|while|however|and\s+(?=[A-Z][a-z]+\s+(?:increases|decreases|reduces|improves|outperforms|reported|showed)))")
@@ -71,12 +74,19 @@ def _extract_pubinfo(pages: list[dict[str, Any]], src: Path) -> dict[str, Any]:
     lines = [ln.strip() for ln in head_text.splitlines() if ln.strip()]
     title = next((ln for ln in lines if len(ln) >= 12 and not re.match(r"^(doi:|http|vol\.)", ln, re.I)), src.stem)[:200]
     doi_m = DOI_RE.search(head_text)
+    arxiv_m = ARXIV_RE.search(head_text)
     year_m = YEAR_RE.search(head_text)
+    if doi_m:
+        identifier = f"doi:{doi_m.group(1)}"
+    elif arxiv_m:
+        identifier = f"arXiv:{arxiv_m.group(1)}"
+    else:
+        identifier = f"file:{src.name}"
     return {
         "paper_title": title,
         "authors": "unknown_verify_header",
         "year": year_m.group(1) if year_m else "unknown",
-        "identifier": f"doi:{doi_m.group(1)}" if doi_m else f"file:{src.name}",
+        "identifier": identifier,
     }
 
 
@@ -203,10 +213,11 @@ def main() -> int:
     }
     (args.output_dir / "nanopubs.jsonld").write_text(json.dumps(jsonld, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Also export lightweight TriG representation
+    # Also export 3-part Nanopublication TriG representation (_head, _assertion, _prov, _pubinfo)
     trig_lines = [
         "@prefix np: <http://www.nanopub.org/nschema#> .",
         "@prefix prov: <http://www.w3.org/ns/prov#> .",
+        "@prefix dce: <http://purl.org/dc/elements/1.1/> .",
         "@prefix ex: <urn:nanopub:> .",
         "",
     ]
@@ -214,15 +225,32 @@ def main() -> int:
         uid = u["id"]
         a = u["assertion"]
         p = u["provenance"]
-        q = p["evidence_quote"].replace('"', '\\"')
+        pub = u["pubinfo"]
+        trig_lines.append(
+            f"ex:{uid}_head {{ ex:{uid} a np:Nanopublication ; "
+            f"np:hasAssertion ex:{uid}_assertion ; "
+            f"np:hasProvenance ex:{uid}_prov ; "
+            f"np:hasPublicationInfo ex:{uid}_pubinfo . }}"
+        )
         trig_lines.append(
             f"ex:{uid}_assertion {{ ex:{uid} ex:subject {json.dumps(a['subject'], ensure_ascii=False)} ; "
             f"ex:predicate {json.dumps(a['predicate'], ensure_ascii=False)} ; "
+            f"ex:canonical_relation {json.dumps(a['canonical_relation'], ensure_ascii=False)} ; "
             f"ex:object {json.dumps(a['object'], ensure_ascii=False)} ; "
-            f"ex:conditions {json.dumps(a['conditions'], ensure_ascii=False)} . }}"
+            f"ex:conditions {json.dumps(a['conditions'], ensure_ascii=False)} ; "
+            f"ex:polarity {json.dumps(a['polarity'], ensure_ascii=False)} . }}"
         )
         trig_lines.append(
-            f"ex:{uid}_prov {{ ex:{uid} prov:value \"{q}\" ; ex:page {int(p['page'])} ; ex:owner {json.dumps(p['owner'], ensure_ascii=False)} . }}"
+            f"ex:{uid}_prov {{ ex:{uid} prov:value {json.dumps(p['evidence_quote'], ensure_ascii=False)} ; "
+            f"ex:page {int(p['page'])} ; "
+            f"ex:owner {json.dumps(p['owner'], ensure_ascii=False)} ; "
+            f"ex:reported_by {json.dumps(p['reported_by'], ensure_ascii=False)} ; "
+            f"ex:transmission {json.dumps(p['transmission'], ensure_ascii=False)} . }}"
+        )
+        trig_lines.append(
+            f"ex:{uid}_pubinfo {{ ex:{uid} dce:title {json.dumps(pub['paper_title'], ensure_ascii=False)} ; "
+            f"dce:identifier {json.dumps(pub['identifier'], ensure_ascii=False)} ; "
+            f"dce:date {json.dumps(pub['year'], ensure_ascii=False)} . }}"
         )
     (args.output_dir / "nanopubs.trig").write_text("\n".join(trig_lines) + "\n", encoding="utf-8")
 
@@ -237,6 +265,7 @@ def main() -> int:
     result["pubinfo"] = pubinfo
     result["nanopubs"] = nanopubs
     result["jsonld_path"] = "nanopubs.jsonld"
+    result["trig_path"] = "nanopubs.trig"
     result["uncertainty"] = uncertainty
     result["change_records"] = [
         {

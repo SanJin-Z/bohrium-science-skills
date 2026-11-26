@@ -1,7 +1,10 @@
 # Edge Cases — Reading 03 Literature Translation
 
-1. **Missing / Scanned Text Layer:** Record sparse/image-only pages in `uncertainty`; run OCR if available, never guess unreadable words.
-2. **Domain Term Ambiguity:** Keep the primary target term in `glossary_locked.json`, attach source English/Greek/Latin term in parentheses at first mention, and note alternatives in `uncertainty`.
-3. **Inline Equations & Units:** Preserve exact LaTeX/Unicode symbols, SI units, percentages, and equation numbers `(1)` verbatim; never round numbers during translation.
-4. **Citations & References:** Keep citation keys (`[1]`, `(Smith et al., 2020)`) verbatim; bibliographic entries at the end can be preserved in original language unless the task explicitly asks to translate titles.
-5. **Negation & Hedging:** Preserve modal strength (`may`, `suggests`, `indicates`, `does not prove`) accurately.
+1. **Missing / Scanned Text Layer:** `segment_and_glossary.py` records sparse/image-only pages (`< 15` chars) in `uncertainty`; run OCR if available, otherwise mark affected segments `[UNTRANSLATED: missing_text_layer]` and never guess unreadable words.
+2. **Image-Embedded Equations & Tables:** If a formula or table is rasterized or broken in the PDF text layer, mark `target_text` as `[UNTRANSLATED: image_embedded_equation_or_table]` (or translate surrounding prose only while preserving verifiable symbols) and log the page/segment in `uncertainty`.
+3. **Domain Term Ambiguity:** Keep the primary target term in `glossary_locked.json`, attach the source English/Greek/Latin term in parentheses at first mention, and note candidate alternatives in `uncertainty`.
+4. **Inline Equations, Scientific Notation, Chemical Formulas & Units:** Preserve exact LaTeX/Unicode symbols, scientific notation (`1.2e-5` or `1.2 × 10^-5`), IUPAC chemical stoichiometries (`Bi2Te3`, `Sn0.98Eu0.02Te`), SI units, percentages, and equation numbers `(1)` verbatim; never round numbers during translation.
+5. **Unparseable Citations & References:** Keep inline citation keys (`[1]`, `[1–3, 5]`, `(Smith et al., 2020)`) verbatim; bibliographic entries at the end can be preserved in the original language unless the task explicitly asks to translate reference titles, with any malformed/truncated entries logged in `uncertainty`.
+6. **Incomplete or Mixed-Language Source Text:** Translate only verifiable source segments, preserve code/proper nouns/foreign-language quotes accurately, and mark truncated pages or missing source sections in `uncertainty` with `status: "partial"`.
+7. **Negation & Hedging Polarity:** Preserve modal strength (`may`, `suggests`, `indicates`, `does not prove`) and explicit negations (`not`, `never`, `without`, `cannot`) accurately so `verify_translation.py --strict` passes without polarity flags.
+8. **Scope & Maintenance:** Glossary locking and invariant checks support any scientific discipline via `glossary_locked.json`; domain-specific terms not auto-extracted by heuristics should be added manually to `glossary_locked.json` before Step 3.

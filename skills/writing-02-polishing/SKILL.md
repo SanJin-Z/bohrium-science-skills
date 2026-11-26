@@ -29,21 +29,23 @@ Inspect `/app/work/sentences.json` and `glossary`: identifies variant term spell
 Determine target register (`journal_article`, `thesis`, `grant_proposal`, `rebuttal`, `abstract`) from `task.md`/`case.json`. Lock canonical terminology before editing.
 
 ### Step 3: Perform Minimal-Edit Sentence Polishing
-Update `edits` (`sent_id`, `original`, `revised`, `edit_type`, `reason`, `preserved_claim: true`) and assemble `polished_text`. Keep numbers, units, citations, negation scope, and hedging strength (`may`/`suggests` vs. `proves`) intact.
+Update `edits` (`sent_id`, `original`, `revised`, `edit_type`, `reason`, `preserved_claim: true`) and assemble `polished_text`. Apply minimal-edit discipline (never rewrite whole paragraphs or swap domain terms gratuitously), remove Chinglish/literal-translation patterns per `references/style_guides.md`, and keep numbers, units, p-values, citations, negation scope, correlation vs. causation (`associated with` != `causes`), and hedging strength (`may`/`suggests` vs. `proves`) intact.
 
 ### Step 4: Run Semantic-Preservation & Edit Auditor (`verify_polish.py`)
 ```bash
 python3 /skills/weekly-skill/scripts/verify_polish.py \
   --case-json /input/case.json \
   --sentences-json /app/work/sentences.json \
-  --result /app/output/result.json
+  --result /app/output/result.json \
+  --strict
 ```
-Catches dropped numbers/units/citations, lost negations, unauthorized hedging escalation (`may` -> `proves`), or missing edit rationales.
+Catches dropped numbers/units/citations, altered p-values, correlation-to-causation shifts, lost negations, unauthorized hedging escalation (`may` -> `proves`), glossary internal conflicts, missing edit rationales, and (with `--strict`) undefined standalone acronyms.
 
 ### Step 5: Finalize Audit Metadata
 Confirm `status`, `sources`, `uncertainty` (e.g., ambiguous technical phrasing needing author sign-off), and `change_records`.
 
 ## References
+- [references/style_guides.md](references/style_guides.md)
 - [references/schema_dict.md](references/schema_dict.md)
 - [references/edge_cases.md](references/edge_cases.md)
 - [examples/minimal_example.md](examples/minimal_example.md)

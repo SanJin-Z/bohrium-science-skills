@@ -10,11 +10,76 @@ import sys
 from pathlib import Path
 from typing import Any
 
-NUM_RE = re.compile(r"\b\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?[%％]?")
-CITE_RE = re.compile(r"(\[\d+(?:\s*[-,]\s*\d+)*\]|\([A-Z][A-Za-z-]+(?:\s+et\s+al\.)?,\s*\d{4}[a-z]?(?:;\s*[A-Z][A-Za-z-]+(?:\s+et\s+al\.)?,\s*\d{4}[a-z]?)*\))")
-CHEM_RE = re.compile(r"\b(?:[A-Z][a-z]?\d+){2,}[A-Za-z0-9]*\b")
-NEG_EN_RE = re.compile(r"\b(?:not|never|no|neither|nor|without|cannot|can't|unable)\b", re.I)
-NEG_ZH_RE = re.compile(r"(?:不|未|无|没有|并非|绝非|无法|不能)")
+IUPAC_ELEMENTS = {
+    "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
+    "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
+    "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+    "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr",
+    "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn",
+    "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd",
+    "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb",
+    "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
+    "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th",
+    "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm",
+    "Md", "No", "Lr", "Rf", "Db", "Sg", "Bh", "Hs", "Mt", "Ds",
+    "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og",
+}
+UNIT_TOKENS_EXCLUDED = {"GeV", "MeV", "keV", "eV", "THz", "GHz", "MHz", "kHz", "Hz", "MPa", "GPa", "kPa"}
+
+NUM_RE = re.compile(r"(?<![A-Za-z0-9.])\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?[%％]?(?!\d)")
+SCI_TEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:×|\\times|\*)\s*10\s*\^\s*\{?\s*([+-]?\d+)\s*\}?")
+CITE_RE = re.compile(
+    r"(\[\d+(?:\s*[-\u2013\u2014\u2212,]\s*\d+)*\]|"
+    r"\([A-Z][A-Za-z-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z-]+|\s+et\s+al\.)?,\s*\d{4}[a-z]?"
+    r"(?:;\s*[A-Z][A-Za-z-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z-]+|\s+et\s+al\.)?,\s*\d{4}[a-z]?)*\))"
+)
+CHEM_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Z][a-z]?(?:\d+(?:(?<=0)\.\d+|\.\d+(?=[A-Z]))?)?){2,}(?![A-Za-z0-9])")
+CHEM_PART_RE = re.compile(r"([A-Z][a-z]?)(\d+(?:\.\d+)?)?")
+NEG_EN_RE = re.compile(
+    r"\b(?:not|never|no|neither|nor|without|cannot|can't|doesn't|don't|didn't|won't|isn't|aren't|wasn't|weren't|fail(?:s|ed)?|unable|lack(?:s|ed)?)\b",
+    re.I,
+)
+NEG_ZH_RE = re.compile(r"(?:不|未|无|没有|并非|绝非|无法|不能|未能|并未|尚未|缺乏|缺少|难以|无需|无须|毫不)")
+
+
+def extract_chemical_formulas(text: str) -> list[str]:
+    """Extract tokens that decompose completely into >= 2 valid IUPAC element symbols with at least one digit."""
+    formulas: list[str] = []
+    seen: set[str] = set()
+    for m in CHEM_CANDIDATE_RE.finditer(text):
+        tok = m.group(0)
+        if tok in UNIT_TOKENS_EXCLUDED or not any(ch.isdigit() for ch in tok):
+            continue
+        parts = CHEM_PART_RE.findall(tok)
+        if len(parts) < 2:
+            continue
+        if "".join(el + num for el, num in parts) != tok:
+            continue
+        if all(el in IUPAC_ELEMENTS for el, _ in parts) and tok not in seen:
+            seen.add(tok)
+            formulas.append(tok)
+    return formulas
+
+
+def _normalize_num_token(tok: str) -> str:
+    norm = tok.strip().replace("％", "%").lower()
+    if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?%?", norm):
+        norm = norm.replace(",", "")
+    return norm
+
+
+def _extract_target_numbers(text: str) -> tuple[set[str], set[str]]:
+    exact_set = {_normalize_num_token(n) for n in NUM_RE.findall(text)}
+    for mant, exp in SCI_TEN_RE.findall(text):
+        exact_set.add(f"{mant}e{exp}")
+    base_set = {n.rstrip("%") for n in exact_set}
+    return exact_set, base_set
+
+
+def _normalize_citation(cite: str) -> str:
+    s = re.sub(r"[\u2013\u2014\u2212]", "-", cite)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
 def verify_translation(
@@ -74,18 +139,24 @@ def verify_translation(
             continue
 
         # Check numbers, formulas & citations preserved
-        src_nums = {n.replace("％", "%") for n in NUM_RE.findall(src)}
-        tgt_nums = {n.replace("％", "%") for n in NUM_RE.findall(tgt)}
-        missing_nums = [n for n in sorted(src_nums) if n not in tgt_nums and n.rstrip("%") not in tgt]
+        src_nums = sorted({_normalize_num_token(n) for n in NUM_RE.findall(src)})
+        tgt_nums_exact, tgt_nums_base = _extract_target_numbers(tgt)
+        missing_nums = [
+            n
+            for n in src_nums
+            if n not in tgt_nums_exact and not (n.endswith("%") and n.rstrip("%") in tgt_nums_base)
+        ]
         if missing_nums:
             invariant_issues.append({"seg_id": sid, "issue": "missing_numbers", "items": missing_nums[:5]})
 
-        missing_chem = [ch for ch in sorted(set(CHEM_RE.findall(src))) if ch not in tgt]
+        tgt_chems = set(extract_chemical_formulas(tgt))
+        missing_chem = [ch for ch in sorted(set(extract_chemical_formulas(src))) if ch not in tgt_chems and ch not in tgt]
         if missing_chem:
             invariant_issues.append({"seg_id": sid, "issue": "missing_chemical_or_formula_tokens", "items": missing_chem[:5]})
 
-        src_cites = set(CITE_RE.findall(src))
-        missing_cites = [c for c in sorted(src_cites) if c not in tgt]
+        src_cites = sorted(set(CITE_RE.findall(src)))
+        tgt_cites_norm = {_normalize_citation(c) for c in CITE_RE.findall(tgt)}
+        missing_cites = [c for c in src_cites if _normalize_citation(c) not in tgt_cites_norm and c not in tgt]
         if missing_cites:
             invariant_issues.append({"seg_id": sid, "issue": "missing_citations", "items": missing_cites[:5]})
 
@@ -98,10 +169,15 @@ def verify_translation(
         # Locked glossary consistency check
         for entry in glossary:
             term = entry.get("term", "")
+            acr = (entry.get("acronym") or "").strip()
             target_term = (entry.get("target_term") or "").strip()
-            if term and target_term and re.search(r"\b" + re.escape(term) + r"\b", src, re.I):
-                if target_term not in tgt and (not entry.get("acronym") or entry["acronym"] not in tgt):
-                    glossary_issues.append({"seg_id": sid, "term": term, "expected": target_term})
+            if not target_term:
+                continue
+            term_in_src = bool(term and re.search(r"\b" + re.escape(term) + r"\b", src, re.I))
+            acr_in_src = bool(len(acr) >= 2 and re.search(r"\b" + re.escape(acr) + r"\b", src))
+            if term_in_src or acr_in_src:
+                if target_term not in tgt and (not acr or acr not in tgt):
+                    glossary_issues.append({"seg_id": sid, "term": term or acr, "expected": target_term})
 
     if seg_by_id:
         missing_segs = [sid for sid in seg_by_id if sid not in seen_ids]

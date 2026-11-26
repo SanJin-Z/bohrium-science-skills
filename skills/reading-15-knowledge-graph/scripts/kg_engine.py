@@ -75,6 +75,13 @@ def _norm_key(label: str) -> str:
     return re.sub(r"\s+", " ", label.strip().lower())
 
 
+def _make_paper_id(src: Path) -> str:
+    generic = {"paper.pdf", "source.pdf", "document.pdf", "main.pdf", "paper.txt", "paper.md"}
+    if src.name.lower() in generic and src.parent.name and src.parent.name not in {"input", "work", "output", "."}:
+        return f"{src.parent.name}/{src.name}"
+    return src.name
+
+
 def _infer_entity_type(name: str) -> str:
     low = name.lower()
     if "et al." in low:
@@ -141,7 +148,7 @@ def build_graph(pages: list[dict[str, Any]], paper_id: str) -> dict[str, Any]:
         sentences = re.split(r"(?<=[.!?。！？])\s+", flat)
         for sent in sentences:
             for m in CAP_ENTITY_RE.findall(sent):
-                if len(m) < 4 or m.split()[0] in {"The", "This", "These", "Those", "In", "On", "For", "As", "We", "However", "Table", "Figure"}:
+                if (len(m) < 4 and _norm_key(m) not in alias_to_canonical) or len(m) < 3 or m.split()[0] in {"The", "This", "These", "Those", "In", "On", "For", "As", "We", "However", "Table", "Figure"}:
                     continue
                 canon = alias_to_canonical.get(_norm_key(m), m.strip())
                 freq[canon] += 1
@@ -219,6 +226,7 @@ def build_graph(pages: list[dict[str, Any]], paper_id: str) -> dict[str, Any]:
                     {
                         "source": name_to_id[src_ent],
                         "target": name_to_id[dst_ent],
+                        "paper_id": paper_id,
                         "page": pno,
                         "reason": "co-occurrence_without_explicit_typed_relation_verb",
                         "evidence_snippet": sent[:200],
@@ -245,7 +253,7 @@ def run_queries(kg: dict[str, Any]) -> list[dict[str, Any]]:
 
     queries: list[dict[str, Any]] = []
     # Query 1: Hub entity neighborhood
-    hub = nodes[0] if not deg else next((n for n in nodes if n["id"] == deg.most_common(1)[0][0]), nodes[0] if nodes else None)
+    hub = (nodes[0] if nodes else None) if not deg else next((n for n in nodes if n["id"] == deg.most_common(1)[0][0]), nodes[0] if nodes else None)
     hub_id = hub["id"] if hub else None
     hub_edges = [e for e in edges if e["source"] == hub_id or e["target"] == hub_id][:10]
     queries.append(
@@ -286,9 +294,13 @@ def run_queries(kg: dict[str, Any]) -> list[dict[str, Any]]:
 
 def merge_graphs(existing: dict[str, Any], incoming: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Incrementally merge incoming KG into existing KG preserving existing node IDs."""
-    nodes = list(existing.get("nodes", []))
-    edges = list(existing.get("edges", []))
+    nodes = [
+        {**n, "aliases": list(n.get("aliases", [])), "provenance": list(n.get("provenance", []))}
+        for n in existing.get("nodes", [])
+    ]
+    edges = [dict(e) for e in existing.get("edges", [])]
     label_to_id = {_norm_key(n["label"]): n["id"] for n in nodes}
+    node_by_id = {n["id"]: n for n in nodes}
     old_to_new: dict[str, str] = {}
     added_nodes = 0
     merged_nodes = 0
@@ -299,19 +311,22 @@ def merge_graphs(existing: dict[str, Any], incoming: dict[str, Any]) -> tuple[di
         if k in label_to_id:
             target_id = label_to_id[k]
             old_to_new[n["id"]] = target_id
-            for ex in nodes:
-                if ex["id"] == target_id:
-                    ex.setdefault("provenance", []).extend(n.get("provenance", []))
-                    break
+            ex = node_by_id[target_id]
+            ex_alias_keys = {_norm_key(a) for a in ex.get("aliases", [])}
+            for al in n.get("aliases", []):
+                if _norm_key(al) not in ex_alias_keys:
+                    ex.setdefault("aliases", []).append(al)
+                    ex_alias_keys.add(_norm_key(al))
+            ex.setdefault("provenance", []).extend(n.get("provenance", []))
             merged_nodes += 1
         else:
             new_id = f"N_{next_n:03d}"
             next_n += 1
             old_to_new[n["id"]] = new_id
             label_to_id[k] = new_id
-            new_node = dict(n)
-            new_node["id"] = new_id
+            new_node = {**n, "id": new_id, "aliases": list(n.get("aliases", [])), "provenance": list(n.get("provenance", []))}
             nodes.append(new_node)
+            node_by_id[new_id] = new_node
             added_nodes += 1
 
     edge_keys = {(e["source"], e["relation"], e["target"]) for e in edges}
@@ -326,7 +341,15 @@ def merge_graphs(existing: dict[str, Any], incoming: dict[str, Any]) -> tuple[di
         t_id = old_to_new.get(e["target"], e["target"])
         existing_rels = pair_rels[(s_id, t_id)]
         if (e["relation"] == "contradicts" and "supports" in existing_rels) or (e["relation"] == "supports" and "contradicts" in existing_rels):
-            conflicts.append({"source": s_id, "target": t_id, "existing": sorted(existing_rels), "incoming": e["relation"]})
+            conflicts.append(
+                {
+                    "source": s_id,
+                    "target": t_id,
+                    "existing": sorted(existing_rels),
+                    "incoming": e["relation"],
+                    "incoming_provenance": e.get("provenance", {}),
+                }
+            )
         if (s_id, e["relation"], t_id) not in edge_keys:
             edge_keys.add((s_id, e["relation"], t_id))
             pair_rels[(s_id, t_id)].add(e["relation"])
@@ -338,14 +361,69 @@ def merge_graphs(existing: dict[str, Any], incoming: dict[str, Any]) -> tuple[di
             edges.append(ne)
             added_edges += 1
 
+    # Detect cross-paper homonym acronym collisions without force-merging distinct expansions
+    acr_to_canons: dict[str, set[str]] = defaultdict(set)
+    for entry in existing.get("alias_map", []) + incoming.get("alias_map", []):
+        canon = entry.get("canonical", "")
+        ck = _norm_key(canon)
+        for al in entry.get("aliases", []):
+            ak = _norm_key(al)
+            if ak and ak != ck:
+                acr_to_canons[al.strip()].add(ck)
+
+    homonym_conflicts = list(existing.get("homonym_conflicts", [])) + list(incoming.get("homonym_conflicts", []))
+    seen_homonyms = {_norm_key(h.get("acronym", "")) for h in homonym_conflicts}
+    new_homonyms: list[dict[str, Any]] = []
+    for acr, canons in sorted(acr_to_canons.items()):
+        if len(canons) > 1 and _norm_key(acr) not in seen_homonyms:
+            seen_homonyms.add(_norm_key(acr))
+            rec = {
+                "issue": "homonym_acronym_conflict",
+                "acronym": acr,
+                "expansions": sorted(canons),
+                "detail": f"Skipped cross-paper merge for '{acr}' because multiple expansions were observed.",
+            }
+            homonym_conflicts.append(rec)
+            new_homonyms.append(rec)
+
+    alias_map: list[dict[str, Any]] = []
+    seen_alias_keys: set[tuple[str, tuple[str, ...]]] = set()
+    for entry in existing.get("alias_map", []) + incoming.get("alias_map", []):
+        akey = (_norm_key(entry.get("canonical", "")), tuple(sorted(_norm_key(a) for a in entry.get("aliases", []))))
+        if akey not in seen_alias_keys:
+            seen_alias_keys.add(akey)
+            alias_map.append(entry)
+
+    remapped_uncertain = []
+    for u in incoming.get("uncertain_relations", []):
+        nu = dict(u)
+        nu["source"] = old_to_new.get(u.get("source", ""), u.get("source", ""))
+        nu["target"] = old_to_new.get(u.get("target", ""), u.get("target", ""))
+        remapped_uncertain.append(nu)
+
+    merged_sources: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for src in existing.get("sources", []) + incoming.get("sources", []):
+        sp = src.get("path", "")
+        if sp and sp not in seen_paths:
+            seen_paths.add(sp)
+            merged_sources.append(src)
+
     merged = {
         "nodes": nodes,
         "edges": edges,
-        "alias_map": existing.get("alias_map", []) + incoming.get("alias_map", []),
-        "uncertain_relations": existing.get("uncertain_relations", []) + incoming.get("uncertain_relations", []),
-        "homonym_conflicts": existing.get("homonym_conflicts", []) + incoming.get("homonym_conflicts", []),
+        "alias_map": alias_map,
+        "uncertain_relations": list(existing.get("uncertain_relations", [])) + remapped_uncertain,
+        "homonym_conflicts": homonym_conflicts,
+        "sources": merged_sources,
     }
-    log = {"added_nodes": added_nodes, "merged_nodes": merged_nodes, "added_edges": added_edges, "conflicts": conflicts}
+    log = {
+        "added_nodes": added_nodes,
+        "merged_nodes": merged_nodes,
+        "added_edges": added_edges,
+        "conflicts": conflicts,
+        "homonym_conflicts": new_homonyms,
+    }
     return merged, log
 
 
@@ -359,18 +437,18 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, default=Path("/app/output"))
     args = parser.parse_args()
 
+    if args.mode == "query":
+        kg_file = args.existing_kg or (args.output_dir / "knowledge_graph.json")
+        kg = json.loads(kg_file.read_text(encoding="utf-8"))
+        print(json.dumps(run_queries(kg), ensure_ascii=False, indent=2))
+        return 0
+
     args.work_dir.mkdir(parents=True, exist_ok=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     case_data: dict[str, Any] = {}
     if args.case_json.is_file():
         case_data = json.loads(args.case_json.read_text(encoding="utf-8"))
-
-    if args.mode == "query":
-        kg_file = args.existing_kg or (args.output_dir / "knowledge_graph.json")
-        kg = json.loads(kg_file.read_text(encoding="utf-8"))
-        print(json.dumps(run_queries(kg), ensure_ascii=False, indent=2))
-        return 0
 
     sources = _find_sources(case_data, args.case_json.parent if args.case_json else Path("."), args.input)
     if not sources:
@@ -384,10 +462,26 @@ def main() -> int:
         (args.output_dir / "result.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
         return 1
 
+    paper_id = _make_paper_id(sources[0])
     pages, backend, uncertainty = _load_pages(sources[0])
-    (args.work_dir / "source_pages.json").write_text(json.dumps({"pages": pages}, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    kg = build_graph(pages, paper_id=sources[0].name)
+    sp_path = args.work_dir / "source_pages.json"
+    papers_store: dict[str, list[dict[str, Any]]] = {}
+    if args.mode == "merge" and sp_path.is_file():
+        try:
+            old_sp = json.loads(sp_path.read_text(encoding="utf-8"))
+            if isinstance(old_sp.get("papers"), dict):
+                papers_store.update(old_sp["papers"])
+            elif isinstance(old_sp.get("pages"), list):
+                old_pid = old_sp.get("paper_id") or "paper_1"
+                papers_store[old_pid] = old_sp["pages"]
+        except Exception:
+            pass
+    papers_store[paper_id] = pages
+    sp_path.write_text(json.dumps({"paper_id": paper_id, "pages": pages, "papers": papers_store}, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    kg = build_graph(pages, paper_id=paper_id)
+    kg["sources"] = [{"path": str(s), "paper_id": paper_id, "backend": backend, "pages": len(pages)} for s in sources]
     merge_log = None
     if args.mode == "merge" and args.existing_kg and args.existing_kg.is_file():
         existing = json.loads(args.existing_kg.read_text(encoding="utf-8"))
@@ -400,6 +494,20 @@ def main() -> int:
 
     (args.output_dir / "knowledge_graph.json").write_text(json.dumps(kg_out, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    conflict_items = []
+    if merge_log is not None:
+        for c in merge_log.get("conflicts", []):
+            conflict_items.append(
+                {
+                    "issue": "cross_paper_relation_conflict",
+                    "source": c["source"],
+                    "target": c["target"],
+                    "existing": c["existing"],
+                    "incoming": c["incoming"],
+                    "detail": f"Conflicting relation polarity between {c['source']} and {c['target']}: existing {c['existing']} vs incoming {c['incoming']}.",
+                }
+            )
+
     result: dict[str, Any] = {}
     contract = case_data.get("output_contract")
     if isinstance(contract, dict):
@@ -407,14 +515,16 @@ def main() -> int:
             result[k] = {} if isinstance(v, dict) else ([] if isinstance(v, list) else "")
     result["case_id"] = case_data.get("case_id", result.get("case_id", ""))
     result["status"] = "partial" if uncertainty else "completed"
-    result["sources"] = [{"path": str(s), "backend": backend, "pages": len(pages)} for s in sources]
+    result["sources"] = kg.get("sources") or [{"path": str(s), "paper_id": paper_id, "backend": backend, "pages": len(pages)} for s in sources]
     result["nodes"] = kg["nodes"]
     result["edges"] = kg["edges"]
     result["alias_map"] = kg["alias_map"]
     result["uncertain_relations"] = kg["uncertain_relations"]
     result["queries"] = queries
     result["knowledge_graph_path"] = "knowledge_graph.json"
-    result["uncertainty"] = uncertainty + kg.get("homonym_conflicts", [])
+    if merge_log is not None:
+        result["merge_log"] = merge_log
+    result["uncertainty"] = uncertainty + kg.get("homonym_conflicts", []) + conflict_items
     result["change_records"] = [
         {
             "step": "kg_engine",

@@ -14,16 +14,117 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-ACRONYM_RE = re.compile(r"\b([A-Z][A-Za-z0-9-]{2,}(?:\s+[A-Z]?[a-z0-9-]+){1,5})\s*\(([A-Z][A-Z0-9-]{1,10})\)")
+IUPAC_ELEMENTS = {
+    "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
+    "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
+    "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+    "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr",
+    "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn",
+    "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd",
+    "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb",
+    "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg",
+    "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th",
+    "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm",
+    "Md", "No", "Lr", "Rf", "Db", "Sg", "Bh", "Hs", "Mt", "Ds",
+    "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og",
+}
+UNIT_TOKENS_EXCLUDED = {"GeV", "MeV", "keV", "eV", "THz", "GHz", "MHz", "kHz", "Hz", "MPa", "GPa", "kPa"}
+ROMAN_NUMERALS = {"II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII"}
+STOPWORDS = {
+    "the", "a", "an", "of", "in", "on", "for", "to", "by", "with", "from",
+    "as", "at", "via", "using", "and", "or", "our", "this", "that", "these",
+    "those", "such", "both", "its", "their",
+}
+CAP_TERM_NOISE = {
+    "In Fig", "In Table", "In Eq", "In Sec", "In Ref", "Grant No", "End Matter",
+    "Physical Review", "Physical Review Letters", "Nature Physics", "Modern Physics",
+    "Rev Lett", "Phys Rev", "Appl Phys", "Nat Phys", "Infrared Millim",
+    "Status Solidi", "Proc Natl", "Terahertz Waves", "Universidade Federal",
+}
+PROSE_UNIT_AFTER_NUM_RE = re.compile(
+    r"^(?:THz|GHz|MHz|kHz|Hz|nm|um|µm|mm|cm|m|km|ps|ns|ms|s|min|h|K|eV|meV|MeV|GeV|V|mV|A|mA|W|mW|kW|Pa|kPa|MPa|GPa|mol|mM|uM|mg|g|kg|%|Ω|Ω)(?:[^A-Za-z]|$)"
+)
+
+ACRONYM_RE = re.compile(r"([A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z][A-Za-z0-9-]*){1,6})\s*\(([A-Z][A-Za-z0-9-]{1,10})\)")
 CAP_TERM_RE = re.compile(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\b")
 NUM_UNIT_RE = re.compile(
-    r"\b\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?(?:\s*(?:%|％|ms|s|min|h|Hz|kHz|MHz|GHz|nm|um|mm|cm|m|km|mg|g|kg|mol|mM|uM|K|°C|eV|GeV|MeV|V|mV|A|mA|W|kW|Pa|kPa|MPa|GPa|bits|bytes|KB|MB|GB|TB|fps|tokens))?"
+    r"(?<![A-Za-z0-9.])\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?(?:\s*(?:%|％|ms|s|min|h|Hz|kHz|MHz|GHz|THz|nm|um|µm|mm|cm|m|km|mg|g|kg|mol|mM|uM|K|°C|eV|meV|GeV|MeV|V|mV|A|mA|W|mW|kW|Pa|kPa|MPa|GPa|ps|ns|Ω|Ω|bits|bytes|KB|MB|GB|TB|fps|tokens))?"
 )
-CITE_RE = re.compile(r"(\[\d+(?:\s*[-,]\s*\d+)*\]|\([A-Z][A-Za-z-]+(?:\s+et\s+al\.)?,\s*\d{4}[a-z]?(?:;\s*[A-Z][A-Za-z-]+(?:\s+et\s+al\.)?,\s*\d{4}[a-z]?)*\))")
-CHEM_RE = re.compile(r"\b(?:[A-Z][a-z]?\d+){2,}[A-Za-z0-9]*\b")
-REF_LABEL_RE = re.compile(r"\b(?:Table|Fig\.?|Figure|Eq\.?|Equation|Section|Sec\.?)\s*\d+(?:\.\d+)*|表\s*\d+|图\s*\d+|式\s*[（(]\d+[)）]", re.I)
-NEG_RE = re.compile(r"\b(?:not|never|no|neither|nor|without|cannot|can't|fail(?:s|ed)?|unable|absent|lack(?:s|ed)?)\b|不|未|无|没有|并非|绝非", re.I)
-HEADING_RE = re.compile(r"^(?:#{1,4}\s+.+|\d+(?:\.\d+){0,2}\s+[A-Z\u4e00-\u9fff][^\n]{1,75}|Abstract|Introduction|Methods?|Results?|Discussion|Conclusion|References|摘要|引言|方法|结果|讨论|结论|参考文献)$")
+CITE_RE = re.compile(
+    r"(\[\d+(?:\s*[-\u2013\u2014\u2212,]\s*\d+)*\]|"
+    r"\([A-Z][A-Za-z-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z-]+|\s+et\s+al\.)?,\s*\d{4}[a-z]?"
+    r"(?:;\s*[A-Z][A-Za-z-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z-]+|\s+et\s+al\.)?,\s*\d{4}[a-z]?)*\))"
+)
+CHEM_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Z][a-z]?(?:\d+(?:(?<=0)\.\d+|\.\d+(?=[A-Z]))?)?){2,}(?![A-Za-z0-9])")
+CHEM_PART_RE = re.compile(r"([A-Z][a-z]?)(\d+(?:\.\d+)?)?")
+REF_LABEL_RE = re.compile(r"\b(?:Table|Tab\.?|Fig\.?|Figure|Eq\.?|Equation|Section|Sec\.?)\s*\d+(?:\.\d+)*|表\s*\d+|图\s*\d+|式\s*[（(]\d+[)）]", re.I)
+NEG_RE = re.compile(
+    r"\b(?:not|never|no|neither|nor|without|cannot|can't|doesn't|don't|didn't|won't|isn't|aren't|wasn't|weren't|fail(?:s|ed)?|unable|absent|lack(?:s|ed)?)\b"
+    r"|不|未|无|没有|并非|绝非|无法|不能|未能|并未|尚未|缺乏|缺少|难以|无需|无须|毫不",
+    re.I,
+)
+CAPTION_START_RE = re.compile(
+    r"^(?:Table|Tab\.?|Fig\.?|Figure|表|图)\s*(?:\d+(?:\.\d+)?|[IVX]{1,5})\s*(?:[.:：—–-]|(?=\s*\([a-z]\)))",
+    re.I,
+)
+STANDALONE_HEADING_RE = re.compile(
+    r"^(?:Abstract|Introduction|Background|Related\s+Work|Methods?|Methodology|Theory|Experiments?|Experimental(?:\s+Setup)?|Results?(?:\s+and\s+Discussion)?|Discussion|Conclusions?|Acknowledgments?|Acknowledgements?|References|Bibliography|Appendix(?:\s+[A-Z0-9]+)?|End\s+Matter|摘要|引言|方法|实验|结果|讨论|结论|致谢|参考文献)$",
+    re.I,
+)
+ARABIC_HEADING_RE = re.compile(r"^(\d+(?:\.\d+){0,2})\s+([A-Z\u4e00-\u9fff][^\n]{1,75})$")
+ROMAN_HEADING_RE = re.compile(r"^[IVX]{1,4}\.\s+[A-Z][^\n]{1,65}$")
+LETTER_HEADING_RE = re.compile(r"^[A-H]\.\s+[A-Z][^\n]{1,65}$")
+MARKDOWN_HEADING_RE = re.compile(r"^#{1,4}\s+.+$")
+ARXIV_STAMP_RE = re.compile(r"^arXiv:\d{4}\.\d{4,5}(?:v\d+)?\s+\[[^\]]+\].*$")
+LONE_MARKER_MERGE_RE = re.compile(r"(?m)^((?:[IVX]{1,4}|[A-H]|\d+(?:\.\d+){0,2})\.)\s*\n+\s*([A-Z\u4e00-\u9fff][^\n]{1,75})$")
+REF_SECTION_RE = re.compile(r"^(?:References|Bibliography|参考文献)\b", re.I)
+
+
+def extract_chemical_formulas(text: str) -> list[str]:
+    """Extract tokens that decompose completely into >= 2 valid IUPAC element symbols with at least one digit."""
+    formulas: list[str] = []
+    seen: set[str] = set()
+    for m in CHEM_CANDIDATE_RE.finditer(text):
+        tok = m.group(0)
+        if tok in UNIT_TOKENS_EXCLUDED or not any(ch.isdigit() for ch in tok):
+            continue
+        parts = CHEM_PART_RE.findall(tok)
+        if len(parts) < 2:
+            continue
+        if "".join(el + num for el, num in parts) != tok:
+            continue
+        if all(el in IUPAC_ELEMENTS for el, _ in parts) and tok not in seen:
+            seen.add(tok)
+            formulas.append(tok)
+    return formulas
+
+
+def _is_heading_line(line: str) -> bool:
+    s = line.strip()
+    if not s or len(s) > 90:
+        return False
+    if CAPTION_START_RE.match(s):
+        return False
+    if MARKDOWN_HEADING_RE.match(s) or STANDALONE_HEADING_RE.match(s):
+        return True
+    if ROMAN_HEADING_RE.match(s) or LETTER_HEADING_RE.match(s):
+        if re.match(r"^[A-Z]\.\s+[A-Z]\.", s) or s.endswith((".", ",", ";")):
+            return False
+        if len(s.split()) <= 10 and "(Fig." not in s and "(Table" not in s and re.search(r"\b[A-Za-z]{3,}\b", s):
+            return True
+        return False
+    m = ARABIC_HEADING_RE.match(s)
+    if m:
+        rest = m.group(2).strip()
+        first_tok = rest.split()[0] if rest.split() else ""
+        if PROSE_UNIT_AFTER_NUM_RE.match(first_tok):
+            return False
+        if len(rest.split()) > 10 or rest.endswith((",", ";")):
+            return False
+        if re.search(r"\((?:Fig\.?|Table)\b", rest, re.I):
+            return False
+        return True
+    return False
 
 
 def _find_source_files(case_data: dict[str, Any], case_dir: Path, explicit_input: Path | None) -> list[Path]:
@@ -53,7 +154,6 @@ def _load_pages(src_path: Path) -> tuple[list[dict[str, Any]], str, list[dict[st
         chunks = [c.strip() for c in re.split(r"\[\[p\.(\d+)\]\]", text)]
         pages: list[dict[str, Any]] = []
         if "[[p." in text:
-            # Pattern splits into [pre, page_num, body, page_num, body...]
             it = iter(chunks[1:])
             for pno_str in it:
                 body = next(it, "")
@@ -95,8 +195,10 @@ def extract_invariants(text: str) -> dict[str, Any]:
     cites = CITE_RE.findall(text)
     labels = REF_LABEL_RE.findall(text)
     negs = NEG_RE.findall(text)
+    chems = extract_chemical_formulas(text)
     return {
         "numbers_units": nums[:30],
+        "chemical_formulas": chems[:20],
         "citations": cites[:20],
         "labels": labels[:20],
         "negation_count": len(negs),
@@ -104,26 +206,46 @@ def extract_invariants(text: str) -> dict[str, Any]:
     }
 
 
+def _clean_page_text(raw_text: str, page_no: int) -> str:
+    lines = raw_text.splitlines()
+    while lines and lines[0].strip() == str(page_no):
+        lines.pop(0)
+    while lines and lines[-1].strip() == str(page_no):
+        lines.pop()
+    cleaned_lines = [ln for ln in lines if not ARXIV_STAMP_RE.match(ln.strip())]
+    joined = "\n".join(cleaned_lines)
+    joined = re.sub(r"-\s*\n\s*", "", joined)
+    joined = LONE_MARKER_MERGE_RE.sub(r"\1 \2", joined)
+    return joined
+
+
 def build_segments(pages: list[dict[str, Any]], max_chars: int = 1200) -> list[dict[str, Any]]:
     segments: list[dict[str, Any]] = []
     current_section = "Opening"
     for p in pages:
         pno = p["page"]
-        clean_p = re.sub(r"-\s*\n\s*", "", p["text"])
+        clean_p = _clean_page_text(p["text"], pno)
         raw_paras = [blk.strip() for blk in re.split(r"\n\s*\n", clean_p) if blk.strip()]
         paras: list[str] = []
         for blk in raw_paras:
             lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
-            has_inline_heading = len(lines) > 1 and any(HEADING_RE.match(ln) for ln in lines)
-            if has_inline_heading or len(blk) > max_chars:
+            has_inline_split = len(lines) > 1 and any(_is_heading_line(ln) or CAPTION_START_RE.match(ln) for ln in lines)
+            if has_inline_split or len(blk) > max_chars:
                 buf: list[str] = []
                 cur_len = 0
                 for ln in lines:
-                    if HEADING_RE.match(ln):
+                    if _is_heading_line(ln):
                         if buf:
                             paras.append(" ".join(buf))
                             buf, cur_len = [], 0
                         paras.append(ln)
+                        continue
+                    if CAPTION_START_RE.match(ln):
+                        if buf:
+                            paras.append(" ".join(buf))
+                            buf, cur_len = [], 0
+                        buf.append(ln)
+                        cur_len = len(ln)
                         continue
                     buf.append(ln)
                     cur_len += len(ln)
@@ -137,11 +259,13 @@ def build_segments(pages: list[dict[str, Any]], max_chars: int = 1200) -> list[d
 
         for para in paras:
             first_line = para.splitlines()[0].strip()
-            is_heading = bool(HEADING_RE.match(para)) or (len(para) < 90 and bool(HEADING_RE.match(first_line)))
-            is_caption = bool(re.match(r"^(?:Table|Fig\.?|Figure|表|图)\s*\d+", para, re.I))
-            if is_heading:
-                current_section = para[:100]
             clean_para = re.sub(r"\s+", " ", para).strip()
+            if not clean_para:
+                continue
+            is_heading = _is_heading_line(clean_para) or (len(clean_para) < 90 and _is_heading_line(first_line))
+            is_caption = bool(CAPTION_START_RE.match(clean_para))
+            if is_heading:
+                current_section = clean_para[:100]
 
             # Cross-page continuation join: previous segment ended mid-sentence & current starts lowercase/continuation
             if (
@@ -152,7 +276,6 @@ def build_segments(pages: list[dict[str, Any]], max_chars: int = 1200) -> list[d
                 and not segments[-1]["is_caption"]
                 and segments[-1]["page"] == pno - 1
                 and not segments[-1]["source_text"].endswith((".", "!", "?", "。", "！", "？", ":"))
-                and clean_para
                 and (clean_para[0].islower() or clean_para[0] in (",", ";", ")"))
             ):
                 joined = segments[-1]["source_text"] + " " + clean_para
@@ -173,32 +296,86 @@ def build_segments(pages: list[dict[str, Any]], max_chars: int = 1200) -> list[d
                     "is_heading": is_heading,
                     "is_caption": is_caption,
                     "source_text": clean_para,
-                    "invariants": extract_invariants(para),
+                    "invariants": extract_invariants(clean_para),
                 }
             )
     return segments
 
 
+def _clean_acronym_phrase(raw_full: str, acr: str) -> str | None:
+    words = raw_full.strip().split()
+    while words and words[0].lower() in STOPWORDS:
+        words.pop(0)
+    if len(words) < 2:
+        return None
+    acr_caps = [ch for ch in acr if ch.isupper()]
+    if len(acr_caps) < 2 or acr in ROMAN_NUMERALS:
+        return None
+    # Trim prefix words before the first word matching acr_caps[0], if >= 2 words remain
+    for pos, w in enumerate(words):
+        sub_inits = [sw[0].upper() for sw in re.split(r"[-/]", w) if sw and sw[0].isalpha()]
+        if acr_caps[0] in sub_inits and len(words) - pos >= 2:
+            words = words[pos:]
+            break
+    # Collect word and hyphen-subword initials in order
+    initials: list[str] = []
+    for w in words:
+        subwords = [sw for sw in re.split(r"[-/]", w) if sw]
+        for sw in subwords:
+            if sw[0].isalpha():
+                initials.append(sw[0].upper())
+    # Verify at least 2 uppercase acronym letters appear in order among word initials
+    matched = 0
+    idx = 0
+    for cap in acr_caps:
+        while idx < len(initials) and initials[idx] != cap:
+            idx += 1
+        if idx < len(initials):
+            matched += 1
+            idx += 1
+    if matched < 2:
+        return None
+    return " ".join(words)
+
+
 def extract_glossary_candidates(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     acronyms: dict[str, dict[str, Any]] = {}
     phrase_counts: Counter[str] = Counter()
+    phrase_first_page: dict[str, int] = {}
+
     for seg in segments:
         txt = seg["source_text"]
-        for full, acr in ACRONYM_RE.findall(txt):
+        for raw_full, acr in ACRONYM_RE.findall(txt):
+            cleaned = _clean_acronym_phrase(raw_full, acr)
+            if not cleaned:
+                continue
             acronyms.setdefault(
                 acr,
-                {"term": full.strip(), "acronym": acr, "target_term": "", "first_page": seg["page"], "count": 0, "locked": False},
+                {"term": cleaned, "acronym": acr, "target_term": "", "first_page": seg["page"], "count": 0, "locked": False},
             )
             acronyms[acr]["count"] += 1
+
+        if REF_SECTION_RE.match(seg.get("section", "")) or re.match(r"^(?:\[\d+\]|\d+\s+[A-Z]\.)", txt):
+            continue
         for m in CAP_TERM_RE.findall(txt):
-            if len(m) >= 5:
+            if len(m) >= 5 and m not in CAP_TERM_NOISE:
                 phrase_counts[m] += 1
+                phrase_first_page.setdefault(m, seg["page"])
 
     entries = list(acronyms.values())
     seen_lower = {e["term"].lower() for e in entries}
     for term, cnt in phrase_counts.most_common(40):
         if cnt >= 2 and term.lower() not in seen_lower:
-            entries.append({"term": term, "acronym": "", "target_term": "", "first_page": None, "count": cnt, "locked": False})
+            entries.append(
+                {
+                    "term": term,
+                    "acronym": "",
+                    "target_term": "",
+                    "first_page": phrase_first_page.get(term),
+                    "count": cnt,
+                    "locked": False,
+                }
+            )
             seen_lower.add(term.lower())
     return entries[:60]
 
@@ -254,6 +431,7 @@ def main() -> int:
         {
             "seg_id": s["seg_id"],
             "page": s["page"],
+            "page_range": s["page_range"],
             "section": s["section"],
             "source_text": s["source_text"],
             "target_text": "",

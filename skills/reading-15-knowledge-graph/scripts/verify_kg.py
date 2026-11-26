@@ -12,7 +12,7 @@ from typing import Any
 
 
 def _norm(s: str) -> str:
-    return re.sub(r"\s+", " ", s.replace("-\n", "")).strip().lower()
+    return re.sub(r"\s+", " ", re.sub(r"-\s*\n\s*", "", s)).strip().lower()
 
 
 def verify_kg(case_path: Path, pages_path: Path, kg_path: Path, result_path: Path) -> dict[str, Any]:
@@ -60,24 +60,34 @@ def verify_kg(case_path: Path, pages_path: Path, kg_path: Path, result_path: Pat
         if not e.get("provenance") or not e["provenance"].get("evidence_snippet"):
             errors.append(f"Edge {e.get('id')} lacks evidence_snippet.")
 
+    for u in kg.get("uncertain_relations", []):
+        if u.get("source") not in node_ids or u.get("target") not in node_ids:
+            errors.append(f"Dangling uncertain_relation: {u.get('source')} -> {u.get('target')}")
+
     if len(queries) < 3:
         errors.append(f"Expected >= 3 real queries, found {len(queries)}.")
 
     pages_map: dict[int, str] = {}
+    papers_map: dict[str, dict[int, str]] = {}
     if pages_path.is_file():
-        for p in json.loads(pages_path.read_text(encoding="utf-8")).get("pages", []):
+        sp_data = json.loads(pages_path.read_text(encoding="utf-8"))
+        for p in sp_data.get("pages", []):
             pages_map[int(p["page"])] = _norm(p.get("text", ""))
+        for pid, plist in sp_data.get("papers", {}).items():
+            papers_map[pid] = {int(p["page"]): _norm(p.get("text", "")) for p in plist}
 
     checked = 0
     matched = 0
-    if pages_map:
+    if pages_map or papers_map:
         for e in edges:
             prov = e.get("provenance", {})
             pno = prov.get("page")
+            pid = prov.get("paper_id")
             snip = prov.get("evidence_snippet", "")
-            if isinstance(pno, int) and pno in pages_map and snip:
+            target_pages = papers_map.get(pid, pages_map) if pid else pages_map
+            if isinstance(pno, int) and pno in target_pages and snip:
                 checked += 1
-                if _norm(snip)[:40] in pages_map[pno]:
+                if _norm(snip)[:40] in target_pages[pno]:
                     matched += 1
         if checked > 0 and (matched / checked) < 0.85:
             errors.append(f"Edge provenance match rate too low: {matched}/{checked}")
@@ -87,6 +97,7 @@ def verify_kg(case_path: Path, pages_path: Path, kg_path: Path, result_path: Pat
         "nodes": len(nodes),
         "edges": len(edges),
         "queries": len(queries),
+        "papers_indexed": len(papers_map) if papers_map else (1 if pages_map else 0),
         "edge_anchors_checked": checked,
         "edge_anchor_hit_rate": round(matched / checked, 4) if checked else 1.0,
         "errors": errors,

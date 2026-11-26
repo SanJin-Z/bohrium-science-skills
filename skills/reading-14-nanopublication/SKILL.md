@@ -11,7 +11,7 @@ Convert research papers into atomic, machine-readable Nanopublication units (`as
 
 - **Inputs:** `/input/case.json`, `task.md`, and source PDF/text under `/input/`.
 - **Working directory:** `/app/work` (`source_pages.json`).
-- **Deliverables:** `/app/output/result.json` (preserving `case_id` and `output_contract`) and `/app/output/nanopubs.jsonld`.
+- **Deliverables:** `/app/output/result.json` (preserving `case_id` and `output_contract`), `/app/output/nanopubs.jsonld`, and `/app/output/nanopubs.trig`.
 - **Attribution rule:** Never confuse a cited author's claim reported by the paper (`reported_by: "paper_authors"`, `owner: "cited_author"`) with the paper's own first-person finding (`owner: "paper_authors"`).
 
 ## 5-Step Workflow
@@ -49,5 +49,6 @@ Confirm `status`, `sources`, `uncertainty`, and `change_records` honestly reflec
 
 ## References
 - [references/schema_dict.md](references/schema_dict.md)
+- [references/relation_vocabulary.json](references/relation_vocabulary.json)
 - [references/edge_cases.md](references/edge_cases.md)
 - [examples/minimal_example.md](examples/minimal_example.md)

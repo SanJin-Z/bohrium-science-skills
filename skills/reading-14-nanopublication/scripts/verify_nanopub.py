@@ -16,6 +16,17 @@ def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
+def _load_canonical_relations() -> set[str]:
+    vp = Path(__file__).resolve().parent.parent / "references" / "relation_vocabulary.json"
+    if vp.is_file():
+        try:
+            data = json.loads(vp.read_text(encoding="utf-8"))
+            return set(data.get("verb_to_canonical", {}).values())
+        except Exception:
+            pass
+    return set()
+
+
 def verify_nanopub(case_path: Path, pages_path: Path, jsonld_path: Path | None, result_path: Path) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -37,19 +48,29 @@ def verify_nanopub(case_path: Path, pages_path: Path, jsonld_path: Path | None, 
         if k not in res:
             errors.append(f"Missing audit key: {k}")
 
-    if jsonld_path and jsonld_path.is_file():
-        try:
-            ld = json.loads(jsonld_path.read_text(encoding="utf-8"))
-            if "@graph" not in ld or "@context" not in ld:
-                errors.append("nanopubs.jsonld missing @context or @graph.")
-        except Exception as exc:
-            errors.append(f"Invalid JSON-LD: {exc}")
+    if jsonld_path is not None:
+        if not jsonld_path.is_file():
+            errors.append(f"Missing JSON-LD file: {jsonld_path}")
+        else:
+            try:
+                ld = json.loads(jsonld_path.read_text(encoding="utf-8"))
+                if "@graph" not in ld or "@context" not in ld:
+                    errors.append("nanopubs.jsonld missing @context or @graph.")
+                elif not isinstance(ld["@graph"], list):
+                    errors.append("nanopubs.jsonld @graph must be a list.")
+                elif len(ld["@graph"]) != len(res.get("nanopubs", [])):
+                    errors.append(
+                        f"nanopubs.jsonld @graph count ({len(ld['@graph'])}) != result.json nanopubs count ({len(res.get('nanopubs', []))})."
+                    )
+            except Exception as exc:
+                errors.append(f"Invalid JSON-LD: {exc}")
 
     pages_map: dict[int, str] = {}
     if pages_path.is_file():
         for p in json.loads(pages_path.read_text(encoding="utf-8")).get("pages", []):
             pages_map[int(p["page"])] = _norm(p.get("text", ""))
 
+    canonical_relations = _load_canonical_relations()
     nanopubs = res.get("nanopubs", [])
     checked = 0
     matched = 0
@@ -64,6 +85,10 @@ def verify_nanopub(case_path: Path, pages_path: Path, jsonld_path: Path | None, 
             errors.append(f"{nid}: assertion missing subject/predicate/object.")
         if len(str(assertion.get("object", ""))) > 220:
             atomicity_flags.append(f"{nid}: object overly long (>220 chars), consider splitting.")
+        if canonical_relations:
+            crel = assertion.get("canonical_relation", "")
+            if not crel or crel not in canonical_relations:
+                warnings.append(f"{nid}: canonical_relation {crel!r} not in controlled relation_vocabulary.json.")
         if not prov.get("owner") or not prov.get("reported_by"):
             errors.append(f"{nid}: provenance missing owner or reported_by.")
         if not pub.get("paper_title") or not pub.get("identifier"):
@@ -71,8 +96,16 @@ def verify_nanopub(case_path: Path, pages_path: Path, jsonld_path: Path | None, 
 
         quote = prov.get("evidence_quote", "")
         pol = assertion.get("polarity", "")
-        if pol == "positive" and quote and re.search(r"\b(?:does\s+not|did\s+not|cannot|no\s+effect|no\s+inhibition|failed\s+to)\b", quote, re.I):
-            if not re.search(r"\b(?:whereas|while|however)\b", quote, re.I):
+        if (
+            pol == "positive"
+            and quote
+            and re.search(
+                r"\b(?:do\s+not|does\s+not|did\s+not|don't|doesn't|didn't|cannot|can't|never|no\s+(?:effect|inhibition|significant|improvement|increase|decrease|difference)|fail(?:s|ed)?\s+to)\b|并未|未能|不显著|没有显著|无明显|无法",
+                quote,
+                re.I,
+            )
+        ):
+            if not re.search(r"\b(?:whereas|while|however)\b|但是|然而", quote, re.I):
                 errors.append(f"{nid}: assertion polarity='positive' contradicts explicit negation in evidence_quote.")
         pno = prov.get("page")
         if pages_map and quote:
@@ -94,6 +127,7 @@ def verify_nanopub(case_path: Path, pages_path: Path, jsonld_path: Path | None, 
         "nanopub_count": len(nanopubs),
         "anchors_checked": checked,
         "anchor_hit_rate": hit_rate,
+        "canonical_vocab_checked": bool(canonical_relations),
         "errors": errors,
         "warnings": warnings,
     }

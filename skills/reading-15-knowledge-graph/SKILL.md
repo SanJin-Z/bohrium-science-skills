@@ -10,9 +10,9 @@ Build a verifiable scientific literature knowledge graph (`nodes`, `edges`, `ali
 ## Runtime Contract & Budget Discipline
 
 - **Inputs:** `/input/case.json`, `task.md`, and source paper(s) under `/input/`.
-- **Working directory:** `/app/work` (`source_pages.json`).
+- **Working directory:** `/app/work` (`source_pages.json`, which accumulates per-paper page text across `--mode merge`).
 - **Deliverables:** `/app/output/result.json` (preserving `case_id` and `output_contract`) and `/app/output/knowledge_graph.json`.
-- **Anti-hallucination rule:** Only instantiate entities and typed edges (`uses`, `compares`, `outperforms`, `supports`, `contradicts`, `derived_from`, `measured_by`) supported by explicit source evidence.
+- **Anti-hallucination rule:** Only instantiate entities and typed edges (`outperforms`, `compares`, `evaluated_on`, `improves`, `uses`, `supports`, `contradicts`, `derived_from`) supported by explicit source evidence.
 
 ## 5-Step Workflow
 
