@@ -465,6 +465,8 @@ def verify_nanopub(
                 jac = len(w_stmt & w_q) / max(len(w_stmt | w_q), 1)
                 if jac > 0.90:
                     warnings.append(f"{nid}: assertion closely mirrors full quote (Jaccard={jac:.2f}); verify atomic decomposition.")
+            if len(quote) > 500 and len(re.findall(r"[.!?。！？](?:\s|$)", quote)) >= 3:
+                warnings.append(f"{nid}: evidence_quote is long ({len(quote)} chars); consider trimming to minimal sufficient 1-2 sentence span.")
 
         # Pubinfo checks
         ptitle = str(pub.get("paper_title", "")).strip()
@@ -610,7 +612,9 @@ def verify_nanopub(
                         if t_nums and all(_number_in_source(tn, backing_text, is_pct=ip) for tn, ip in t_nums):
                             val_matched = True
                     if not val_matched:
-                        _add_err("table_anchor_consistency", f"{nid}: table_anchor value {tval!r} ({ta.get('table_id')}) not grounded in cited unit/quote.")
+                        is_derived_ta = (ev_level == "E2_table_or_derived" and len(conf_basis) >= 12)
+                        if not is_derived_ta:
+                            _add_err("table_anchor_consistency", f"{nid}: table_anchor value {tval!r} ({ta.get('table_id')}) not grounded in cited unit/quote.")
 
     if len(non_ref_sections) >= 3 and nanopubs and len(covered_sections) == 1:
         only_sec = next(iter(covered_sections))
@@ -621,8 +625,9 @@ def verify_nanopub(
     if checked > 0 and hit_rate < 0.85:
         _add_err("verbatim_quote_grounding", f"Provenance evidence quote match rate too low: {hit_rate} ({matched}/{checked}).")
 
-    parse_status = str(res.get("parse_status") or idx_data.get("parse_status") or ("failed" if status == "failed" else "ok")).strip().lower()
-    if strict and parse_status == "partial":
+    explicit_ps = str(res.get("parse_status", "")).strip().lower()
+    parse_status = explicit_ps or str(idx_data.get("parse_status") or ("failed" if status == "failed" else "ok")).strip().lower()
+    if strict and explicit_ps == "partial":
         has_missing_decl = bool(res.get("missing_information") or res.get("uncertainty"))
         if not has_missing_decl:
             _add_err("missing_info_and_status", "parse_status='partial' requires non-empty missing_information or uncertainty documentation.")

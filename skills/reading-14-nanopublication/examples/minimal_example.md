@@ -16,7 +16,13 @@ python3 /skills/weekly-skill/scripts/nanopub_tool.py locate \
   --index /app/work/corpus_index.json \
   --query "Compound A 64%"
 
-# Step 2-3: Write compact /app/work/draft_nanopubs.json (referencing unit_id), then hydrate & export
+# Optional (Mode B / candidate claim audit): 5-dimension diagnostics
+python3 /skills/weekly-skill/scripts/nanopub_tool.py audit \
+  --case-json /input/case.json \
+  --index /app/work/corpus_index.json \
+  --out /app/work/audit_report.json
+
+# Step 2-3: Write compact /app/work/draft_nanopubs.json, auto-trim minimal quotes, dedup-merge & export
 python3 /skills/weekly-skill/scripts/nanopub_tool.py export \
   --draft /app/work/draft_nanopubs.json \
   --index /app/work/corpus_index.json \

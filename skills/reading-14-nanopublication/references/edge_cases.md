@@ -28,9 +28,7 @@
    - When `case.json` supplies `candidate_claims` or `questions` with custom `output_contract` fields, treat `candidate_claims` as hypotheses to verify against `reading_pack.md`, mark unsupported/contradicted ones honestly in `output_contract_answers` (`verified_claims`, `answers`, etc.), and cite compiled `NP_###` units.
    - If `output_contract` declares `assertions` or `claims` instead of `nanopubs`, `nanopub_tool.py export` auto-mirrors hydrated items and `verify_nanopub.py` accepts either key cleanly.
 
-8. **Structured `table_anchor` & Format-Equivalent Numeric Grounding**
-   - Quantitative claims taken from a table block should attach `table_anchor: {"table_id": "Table 2", "row": "...", "column": "...", "value": "..."}`; `verify_nanopub.py` validates that `value` matches the cited unit/quote (`table_anchor_consistency`).
-   - Exact mathematical/format equivalents (`1e-4` vs. `0.0001`, `10,000` vs. `10000`, `0.64` vs. `64%`, `21 percentage points` vs. `21%`) are recognized by numeric grounding while ungrounded/altered numbers still fail `--strict`.
-
-9. **Dual Status (`parse_status` vs. `case_status`) & Embedded `verification`**
-   - Keep text readability (`parse_status`: `ok` / `partial` / `failed`) distinct from task completion (`case_status`: `complete` / `incomplete` / `blocked` / `failed`). Always pass `--write-verification` on the final `verify_nanopub.py` run so `result.json` embeds the self-verifying `verification` report.
+8. **Minimal Sufficient Evidence Spans & Semantic Dedup-Merge**
+   - When `quote_hint` is omitted on a multi-sentence unit, `export` extracts the minimal 1–2 sentence verbatim span matching the claim numbers/entities instead of dumping the entire paragraph.
+   - Equivalent claims sharing `(subject, canonical_relation, polarity, conditions, owner, transmission, salient_numbers)` with high object overlap (`>= 0.85` Jaccard) are merged deterministically (`provenance.additional_evidence` + `merge_log`); claims with distinct numbers (`64%` vs `72%`) are never merged.
+   - Format equivalents (`1e-4` vs. `0.0001`, `10,000` vs. `10000`, `0.64` vs. `64%`, `21 percentage points` vs. `21%`) pass numeric grounding while fabricated numbers and non-derived mismatched `table_anchor` values still fail `--strict`.

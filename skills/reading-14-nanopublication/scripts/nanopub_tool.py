@@ -1497,18 +1497,23 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     sources, _ = _discover_sources(case_data, base_dir, args.input)
     if not sources:
         res = _scaffold_contract(case_data)
+        contract = case_data.get("output_contract") if isinstance(case_data.get("output_contract"), dict) else {}
         res["case_id"] = case_data.get("case_id", res.get("case_id", ""))
         res["status"] = "failed"
-        res["parse_status"] = "failed"
-        res["case_status"] = "failed"
         res["sources"] = []
         res.setdefault("nanopubs", [])
-        res["document_structure"] = {"source_count": 0, "sources": []}
         res["uncertainty"] = [{"page": None, "issue": "missing_source", "detail": "No valid input source file found."}]
-        res["missing_information"] = _build_missing_information(res["uncertainty"])
+        if "parse_status" in contract:
+            res["parse_status"] = "failed"
+        if "case_status" in contract:
+            res["case_status"] = "failed"
+        if "document_structure" in contract:
+            res["document_structure"] = {"source_count": 0, "sources": []}
+        if "missing_information" in contract:
+            res["missing_information"] = _build_missing_information(res["uncertainty"])
         res["change_records"] = [{"step": "ingest", "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "summary": "No source file found."}]
         (args.output_dir / "result.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(json.dumps({"ok": False, "status": "failed", "parse_status": "failed", "case_status": "failed", "issue": "missing_source"}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": False, "status": "failed", "parse_status": "failed", "issue": "missing_source"}, ensure_ascii=False, indent=2))
         return 1
 
     all_pages: list[dict[str, Any]] = []
@@ -1613,25 +1618,30 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     init_case_status = "blocked" if all_unreadable else "in_progress"
 
     res = _scaffold_contract(case_data)
+    contract = case_data.get("output_contract") if isinstance(case_data.get("output_contract"), dict) else {}
     res["case_id"] = case_data.get("case_id", res.get("case_id", ""))
     res["status"] = init_status
-    res["parse_status"] = parse_status
-    res["case_status"] = init_case_status
     res["sources"] = source_records
     res["pubinfo"] = next(iter(pubinfo_by_source.values()))
     if len(pubinfo_by_source) > 1:
         res["pubinfo_list"] = list(pubinfo_by_source.values())
     res.setdefault("nanopubs", [])
-    res["document_structure"] = doc_structure
     res["uncertainty"] = all_uncertainty
-    res["missing_information"] = missing_info
+    if "parse_status" in contract:
+        res["parse_status"] = parse_status
+    if "case_status" in contract:
+        res["case_status"] = init_case_status
+    if "document_structure" in contract:
+        res["document_structure"] = doc_structure
+    if "missing_information" in contract:
+        res["missing_information"] = missing_info
     res["change_records"] = [
         {
             "step": "ingest",
             "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "summary": (
                 f"Ingested {len(sources)} source(s) into {len(all_units)} indexed units "
-                f"({active_count} content units); status={init_status!r}, parse_status={parse_status!r}."
+                f"({active_count} content units); status={init_status!r}."
             ),
         }
     ]
@@ -1641,7 +1651,6 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         "ok": True,
         "status": init_status,
         "parse_status": parse_status,
-        "case_status": init_case_status,
         "sources": len(sources),
         "active_units": active_count,
         "index_path": str(index_path),
@@ -1727,6 +1736,163 @@ def cmd_locate(args: argparse.Namespace) -> int:
     return 0
 
 
+SENT_ABBREV_RE = re.compile(
+    r"(?:et\s+al|fig|figs|tab|eq|vs|i\.e|e\.g|no|vol|dr|prof|ca|approx|ref|refs|sec|\b[A-Z])$",
+    re.I,
+)
+EVIDENCE_RANK = {
+    "E1_direct_explicit": 4,
+    "E2_table_or_derived": 3,
+    "E3_secondary_reported": 2,
+    "E4_speculative": 1,
+}
+OVERBROAD_COMPOUND_RE = re.compile(
+    r"(?:\b(?:whereas|however|although|furthermore|moreover)\b|;\s*[a-zA-Z\u4e00-\u9fff]|然而|但是|并且)",
+    re.I,
+)
+UNIVERSAL_OVERCLAIM_RE = re.compile(
+    r"\b(?:always|universally|proves\s+definitively|in\s+all\s+cases|all\s+systems|100%\s+guarantee)\b",
+    re.I,
+)
+HEDGE_TEXT_RE = re.compile(
+    r"(?:\b(?:may|might|could|suggests?|preliminary|potentially|appears?\s+to|likely|tentative)\b|可能|或许|初步|提示)",
+    re.I,
+)
+CORRELATION_CUE_RE = re.compile(
+    r"(?:\b(?:correlates?\s+with|associated\s+with|co-occurs?\s+with)\b|相关|关联)",
+    re.I,
+)
+AUDIT_THIRD_PARTY_RE = re.compile(
+    r"([A-Z][A-Za-z\-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z\-]+)?\s+et\s+al\.(?:\s*\(\d{4}[a-z]?\)|\s*\[\d+\])?|"
+    r"\([A-Z][A-Za-z\-]+(?:\s+et\s+al\.)?,\s*\d{4}[a-z]?\))\s+(?:showed|reported|found|demonstrated|argued|observed)\b",
+    re.I,
+)
+AUDIT_NEG_CUE_RE = re.compile(
+    r"(?:\b(?:do\s+not|does\s+not|did\s+not|cannot|never|fail(?:s|ed)?\s+to|no\s+(?:effect|inhibition|significant|increase|decrease|difference))\b|"
+    r"并未|未能|并不|不显著|无明显|无法|未发现)",
+    re.I,
+)
+AUDIT_ANY_NEG_RE = re.compile(
+    r"(?:\b(?:not|no|never|without|cannot|fail|lack|absent|unable|negligible)\b|不|未|无|非|否|没|缺)",
+    re.I,
+)
+AUDIT_WEAK_PRONOUNS = {
+    "we", "our", "it", "they", "this", "these", "that", "those",
+    "this paper", "this study", "this work", "the authors", "我们", "本文", "本研究", "该研究",
+}
+
+
+def _split_sentences_verbatim(text: str) -> list[tuple[int, int, str]]:
+    spans: list[tuple[int, int, str]] = []
+    start = 0
+    for m in re.finditer(r"[.!?。！？]+", text):
+        tok = m.group(0)
+        end_pos = m.end()
+        if "." in tok:
+            if end_pos < len(text) and text[end_pos].isdigit():
+                continue
+            prefix = text[start : m.start()].rstrip()
+            if SENT_ABBREV_RE.search(prefix):
+                continue
+            if end_pos < len(text) and not text[end_pos].isspace() and tok == ".":
+                continue
+        raw_seg = text[start:end_pos]
+        trimmed = raw_seg.strip()
+        if trimmed:
+            l_off = len(raw_seg) - len(raw_seg.lstrip())
+            r_off = len(raw_seg.rstrip())
+            spans.append((start + l_off, start + r_off, trimmed))
+        start = end_pos
+    if start < len(text):
+        tail_raw = text[start:]
+        tail_trim = tail_raw.strip()
+        if tail_trim:
+            l_off = len(tail_raw) - len(tail_raw.lstrip())
+            r_off = len(tail_raw.rstrip())
+            spans.append((start + l_off, start + r_off, tail_trim))
+    return spans
+
+
+def _extract_minimal_evidence_span(
+    full_text: str,
+    subject: str,
+    predicate: str,
+    obj: str,
+    conditions: str,
+    is_table: bool = False,
+) -> str:
+    """Extract the shortest verbatim 1-2 sentence (or contiguous table line) span grounding an assertion."""
+    if not full_text or len(full_text) <= 220:
+        return full_text
+
+    claim_all = f"{subject} {predicate} {obj} {conditions}"
+    norm_claim = _norm_match(claim_all)
+    claim_nums = set(re.findall(r"\d+(?:\.\d+)?", norm_claim.replace(",", "")))
+    claim_toks = [
+        t for t in re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", _norm_match(f"{subject} {obj} {conditions}"))
+        if t not in {"none_explicit", "reported_in_source_unit", "positive", "negative"}
+    ]
+
+    def _score_span(cand_text: str) -> tuple[int, float]:
+        nc = _norm_match(cand_text)
+        c_nums = set(re.findall(r"\d+(?:\.\d+)?", nc.replace(",", "")))
+        num_hits = len(claim_nums & c_nums)
+        tok_hits = sum(1 for t in claim_toks if t in nc)
+        return num_hits, num_hits * 4.0 + tok_hits * 1.0
+
+    if is_table:
+        if len(full_text) <= 360:
+            return full_text
+        line_spans: list[tuple[int, int, str]] = []
+        pos = 0
+        for raw_ln in full_text.splitlines(keepends=True):
+            ln_clean = raw_ln.strip()
+            if ln_clean:
+                lo = len(raw_ln) - len(raw_ln.lstrip())
+                ro = len(raw_ln.rstrip())
+                line_spans.append((pos + lo, pos + ro, ln_clean))
+            pos += len(raw_ln)
+        best_tbl: tuple[int, float, int, str] | None = None
+        for i in range(len(line_spans)):
+            for w in (1, 2):
+                if i + w > len(line_spans):
+                    continue
+                s0 = line_spans[i][0]
+                e0 = line_spans[i + w - 1][1]
+                sub = full_text[s0:e0].strip()
+                nh, sc = _score_span(sub)
+                cand_key = (nh, sc, -len(sub))
+                if best_tbl is None or cand_key > (best_tbl[0], best_tbl[1], best_tbl[2]):
+                    best_tbl = (nh, sc, -len(sub), sub)
+        if best_tbl and best_tbl[1] > 0:
+            return best_tbl[3]
+        return full_text
+
+    sents = _split_sentences_verbatim(full_text)
+    if len(sents) <= 1:
+        return full_text
+
+    singles: list[tuple[int, float, int, str]] = []
+    pairs: list[tuple[int, float, int, str]] = []
+    for i, (s_start, s_end, s_txt) in enumerate(sents):
+        nh, sc = _score_span(s_txt)
+        singles.append((nh, sc, len(s_txt), full_text[s_start:s_end]))
+        if i + 1 < len(sents):
+            p_start = s_start
+            p_end = sents[i + 1][1]
+            p_sub = full_text[p_start:p_end].strip()
+            p_nh, p_sc = _score_span(p_sub)
+            pairs.append((p_nh, p_sc, len(p_sub), p_sub))
+
+    best_single = max(singles, key=lambda x: (x[0], x[1], -x[2]))
+    best_pair = max(pairs, key=lambda x: (x[0], x[1], -x[2])) if pairs else best_single
+    if best_single[1] <= 0 and best_pair[1] <= 0:
+        return full_text
+    if best_single[0] >= best_pair[0] and best_single[1] >= 0.8 * best_pair[1]:
+        return best_single[3]
+    return best_pair[3]
+
+
 def _align_quote_in_text(hint: str, full_text: str) -> str:
     """Resolve minor punctuation/whitespace/ligature drift in hint to an exact verbatim substring of full_text."""
     if not hint or not hint.strip():
@@ -1737,7 +1903,7 @@ def _align_quote_in_text(hint: str, full_text: str) -> str:
     nh = _norm_match(hint)
     if nh in _norm_match(full_text):
         # Find best sentence or direct span preserving original characters
-        sents = re.split(r"(?<=[.!?。！？])\s+", full_text)
+        sents = [s for _, _, s in _split_sentences_verbatim(full_text)]
         for s in sents:
             if nh in _norm_match(s):
                 return s.strip()
@@ -1782,6 +1948,7 @@ def _write_exports(nanopubs: list[dict[str, Any]], output_dir: Path, onto: dict[
             "section": "ex:section",
             "figure_table_refs": "ex:figure_table_refs",
             "table_anchor": "ex:table_anchor",
+            "additional_evidence": "ex:additional_evidence",
             "evidence_level": "ex:evidence_level",
             "confidence": "ex:confidence",
             "confidence_basis": "ex:confidence_basis",
@@ -1948,7 +2115,12 @@ def _hydrate_nanopub(
             combined_full = combined_text
         else:
             combined_full = (combined_text + " " + str(primary_u.get("cross_page_bridge", ""))).strip()
-        quote = _align_quote_in_text(hint, combined_full) if hint else combined_text
+        if hint:
+            quote = _align_quote_in_text(hint, combined_full)
+        else:
+            quote = _extract_minimal_evidence_span(
+                combined_text, subj, pred, obj, cond, is_table=bool(primary_u.get("is_table"))
+            )
         sid = primary_u["source_id"]
         loc_type = primary_u["location_type"]
         sec = str(p_in.get("section") or primary_u.get("section") or "Body")
@@ -2085,6 +2257,141 @@ def _merge_missing_info(*lists: Any) -> list[dict[str, Any]]:
     return merged_list
 
 
+def _norm_salient_nums(text: str) -> tuple[str, ...]:
+    nums = [n.replace(",", "").lower() for n in re.findall(r"\d+(?:,\d{3})*(?:\.\d+)?(?:e[+-]?\d+)?%?", text, re.I)]
+    return tuple(sorted(set(nums)))
+
+
+def _token_jaccard(a: str, b: str) -> float:
+    ta = set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", _norm_match(a)))
+    tb = set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", _norm_match(b)))
+    if not ta or not tb:
+        return 1.0 if _norm_match(a) == _norm_match(b) else 0.0
+    return len(ta & tb) / max(len(ta | tb), 1)
+
+
+def _dedup_and_merge_nanopubs(hydrated: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically deduplicate semantically equivalent claims and aggregate provenance into additional_evidence."""
+    kept: list[dict[str, Any]] = []
+    merge_log: list[dict[str, Any]] = []
+
+    def _ev_score(np_item: dict[str, Any]) -> tuple[int, float]:
+        p = np_item.get("provenance", {})
+        rk = EVIDENCE_RANK.get(str(p.get("evidence_level", "")), 0)
+        cf = float(p.get("confidence", 0.0) or 0.0)
+        return rk, cf
+
+    def _prov_snapshot(np_item: dict[str, Any]) -> dict[str, Any]:
+        p = np_item.get("provenance", {})
+        snap: dict[str, Any] = {
+            "source_id": p.get("source_id", "S1"),
+            "location_type": p.get("location_type", "pdf_page"),
+            "section": p.get("section", "Body"),
+            "evidence_quote": p.get("evidence_quote", ""),
+            "evidence_level": p.get("evidence_level", "E1_direct_explicit"),
+        }
+        if p.get("unit_id") is not None:
+            snap["unit_id"] = p["unit_id"]
+        for ck in ("page", "paragraph_id", "line_range"):
+            if p.get(ck) is not None:
+                snap[ck] = p[ck]
+        return snap
+
+    for idx_in, cand in enumerate(hydrated):
+        ca = cand["assertion"]
+        cp = cand["provenance"]
+        c_nums = _norm_salient_nums(f"{ca.get('subject', '')} {ca.get('object', '')} {ca.get('conditions', '')}")
+        c_base = (
+            _norm_match(ca.get("subject", "")),
+            ca.get("canonical_relation", ""),
+            ca.get("polarity", "positive"),
+            _norm_match(ca.get("conditions", "")),
+            _norm_match(cp.get("owner", "")),
+            cp.get("transmission", "direct"),
+        )
+        matched_pos: int | None = None
+        basis = "exact_triple_signature"
+        for k_pos, ex in enumerate(kept):
+            ea = ex["assertion"]
+            ep = ex["provenance"]
+            e_base = (
+                _norm_match(ea.get("subject", "")),
+                ea.get("canonical_relation", ""),
+                ea.get("polarity", "positive"),
+                _norm_match(ea.get("conditions", "")),
+                _norm_match(ep.get("owner", "")),
+                ep.get("transmission", "direct"),
+            )
+            if c_base != e_base:
+                continue
+            e_nums = _norm_salient_nums(f"{ea.get('subject', '')} {ea.get('object', '')} {ea.get('conditions', '')}")
+            if c_nums != e_nums:
+                continue
+            eo = _norm_match(ea.get("object", ""))
+            co = _norm_match(ca.get("object", ""))
+            if eo[:60] == co[:60]:
+                matched_pos = k_pos
+                basis = "exact_triple_signature"
+                break
+            if _token_jaccard(eo, co) >= 0.85:
+                matched_pos = k_pos
+                basis = "high_overlap_object"
+                break
+
+        if matched_pos is None:
+            kept.append(cand)
+            continue
+
+        cur_canon = kept[matched_pos]
+        if _ev_score(cand) > _ev_score(cur_canon):
+            winner, loser = cand, cur_canon
+            old_add = winner["provenance"].get("additional_evidence", [])
+            carried = cur_canon["provenance"].get("additional_evidence", [])
+            winner["provenance"]["additional_evidence"] = list(old_add) + list(carried)
+            kept[matched_pos] = winner
+        else:
+            winner, loser = cur_canon, cand
+
+        w_prov = winner["provenance"]
+        add_list = w_prov.setdefault("additional_evidence", [])
+        seen_snaps = {
+            (
+                str(w_prov.get("source_id", "")),
+                str(w_prov.get("unit_id", "")),
+                str(w_prov.get("page", w_prov.get("paragraph_id", ""))),
+                _norm_match(str(w_prov.get("evidence_quote", "")))[:60],
+            )
+        }
+        for s_item in add_list:
+            seen_snaps.add((
+                str(s_item.get("source_id", "")),
+                str(s_item.get("unit_id", "")),
+                str(s_item.get("page", s_item.get("paragraph_id", ""))),
+                _norm_match(str(s_item.get("evidence_quote", "")))[:60],
+            ))
+        l_snap = _prov_snapshot(loser)
+        l_key = (
+            str(l_snap.get("source_id", "")),
+            str(l_snap.get("unit_id", "")),
+            str(l_snap.get("page", l_snap.get("paragraph_id", ""))),
+            _norm_match(str(l_snap.get("evidence_quote", "")))[:60],
+        )
+        if l_key not in seen_snaps:
+            add_list.append(l_snap)
+        for lr in loser["provenance"].get("figure_table_refs", []):
+            if lr not in w_prov.setdefault("figure_table_refs", []):
+                w_prov["figure_table_refs"].append(lr)
+
+        merge_log.append({
+            "kept_id": winner.get("id", f"NP_{matched_pos + 1:03d}"),
+            "merged_id": loser.get("id", f"NP_{idx_in + 1:03d}"),
+            "basis": basis,
+            "evidence_count": 1 + len(add_list),
+        })
+
+    return kept, merge_log
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     onto, v2c = _load_relation_vocabulary()
     case_data: dict[str, Any] = json.loads(args.case_json.read_text(encoding="utf-8")) if args.case_json and args.case_json.is_file() else {}
@@ -2140,6 +2447,9 @@ def cmd_export(args: argparse.Namespace) -> int:
         return 1
 
     hydrated = [_hydrate_nanopub(item, idx, unit_map, pubinfo_by_source, onto, v2c) for idx, item in enumerate(draft_nps, start=1)]
+    merge_log: list[dict[str, Any]] = []
+    if not getattr(args, "no_dedup_merge", False):
+        hydrated, merge_log = _dedup_and_merge_nanopubs(hydrated)
 
     # Scan candidate opposite-relation conflicts for audit convenience
     pair_seen: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
@@ -2163,6 +2473,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 
     merged = dict(base_res)
     contract = case_data.get("output_contract")
+    contract_dict = contract if isinstance(contract, dict) else {}
     if isinstance(contract, dict):
         for k, v in _scaffold_contract(case_data).items():
             merged.setdefault(k, v)
@@ -2192,22 +2503,37 @@ def cmd_export(args: argparse.Namespace) -> int:
     elif claim_source_key in ("assertions", "claims") and isinstance(merged.get(claim_source_key), list):
         merged[claim_source_key] = hydrated
 
-    if not merged.get("document_structure") and idx_data.get("document_structure"):
+    # Emit v3 optional metadata only when requested by output_contract or explicitly present
+    if ("document_structure" in contract_dict or "document_structure" in merged) and idx_data.get("document_structure") and not merged.get("document_structure"):
         merged["document_structure"] = idx_data["document_structure"]
-    merged["missing_information"] = _merge_missing_info(
-        base_res.get("missing_information"),
-        idx_data.get("missing_information"),
-        draft_meta.get("missing_information"),
-        answers_dict.get("missing_information") if isinstance(answers_dict, dict) else None,
+    has_missing_req = (
+        "missing_information" in contract_dict
+        or "missing_information" in draft_meta
+        or (isinstance(answers_dict, dict) and "missing_information" in answers_dict)
+        or "missing_information" in base_res
     )
-    parse_status = idx_data.get("parse_status") or base_res.get("parse_status") or "ok"
-    merged["parse_status"] = parse_status
-    if merged["status"] == "failed" or parse_status == "failed":
-        merged["case_status"] = "failed"
-    elif merged["status"] == "completed":
-        merged["case_status"] = "complete"
-    else:
-        merged["case_status"] = "incomplete"
+    if has_missing_req:
+        merged["missing_information"] = _merge_missing_info(
+            base_res.get("missing_information"),
+            idx_data.get("missing_information"),
+            draft_meta.get("missing_information"),
+            answers_dict.get("missing_information") if isinstance(answers_dict, dict) else None,
+        )
+    if "parse_status" in contract_dict or "parse_status" in base_res or "parse_status" in draft_meta:
+        merged["parse_status"] = idx_data.get("parse_status") or base_res.get("parse_status") or "ok"
+    if "case_status" in contract_dict or "case_status" in base_res or "case_status" in draft_meta:
+        ps_val = merged.get("parse_status") or idx_data.get("parse_status") or "ok"
+        if merged["status"] == "failed" or ps_val == "failed":
+            merged["case_status"] = "failed"
+        elif merged["status"] == "completed":
+            merged["case_status"] = "complete"
+        else:
+            merged["case_status"] = "incomplete"
+
+    if merge_log:
+        merged["merge_log"] = merge_log
+    elif "merge_log" in contract_dict:
+        merged["merge_log"] = []
 
     merged["jsonld_path"] = "nanopubs.jsonld"
     merged["trig_path"] = "nanopubs.trig"
@@ -2222,16 +2548,19 @@ def cmd_export(args: argparse.Namespace) -> int:
     merged.setdefault("change_records", []).append({
         "step": "export",
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "summary": f"Hydrated & exported {len(hydrated)} nanopubs (status={merged['status']}, parse_status={parse_status}); synced JSON-LD, TriG, and report.",
+        "summary": (
+            f"Hydrated & exported {len(hydrated)} nanopubs (status={merged['status']}"
+            + (f", merged_duplicates={len(merge_log)}" if merge_log else "")
+            + "); synced JSON-LD, TriG, and report."
+        ),
     })
     (out_dir / "result.json").write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(json.dumps({
         "ok": True,
         "status": merged["status"],
-        "parse_status": merged["parse_status"],
-        "case_status": merged["case_status"],
         "nanopubs_exported": len(hydrated),
+        "merged_duplicates": len(merge_log),
         "candidate_conflicts": len(cand_conflicts),
         "result_path": str(out_dir / "result.json"),
         "jsonld_path": str(out_dir / "nanopubs.jsonld"),
@@ -2240,8 +2569,274 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit(args: argparse.Namespace) -> int:
+    """Run deterministic 5-dimension quality diagnostics on candidate scientific claims."""
+    onto, _ = _load_relation_vocabulary()
+    canonical_rels = set(onto.keys())
+    idx_data: dict[str, Any] = json.loads(args.index.read_text(encoding="utf-8")) if args.index and args.index.is_file() else {}
+    units: list[dict[str, Any]] = idx_data.get("units", [])
+    unit_map = {str(u.get("unit_id", "")): u for u in units if u.get("unit_id")}
+    paper_meta: dict[str, Any] = idx_data.get("paper_meta", {})
+
+    case_data: dict[str, Any] = json.loads(args.case_json.read_text(encoding="utf-8")) if args.case_json and args.case_json.is_file() else {}
+    claims_raw: list[Any] = []
+    if args.claims and args.claims.is_file():
+        loaded = json.loads(args.claims.read_text(encoding="utf-8"))
+        if isinstance(loaded, list):
+            claims_raw = loaded
+        elif isinstance(loaded, dict):
+            claims_raw = (
+                loaded.get("candidate_claims")
+                or loaded.get("claims")
+                or loaded.get("assertions")
+                or loaded.get("nanopubs")
+                or []
+            )
+    if not claims_raw and case_data:
+        claims_raw = case_data.get("candidate_claims") or case_data.get("claims") or []
+    if not claims_raw and args.result and args.result.is_file():
+        res_data = json.loads(args.result.read_text(encoding="utf-8"))
+        claims_raw, _ = _extract_claim_list(res_data)
+
+    dims_all = (
+        "overbroad_or_compound",
+        "insufficient_or_ungrounded_evidence",
+        "relation_or_direction_error",
+        "subject_or_attribution_confusion",
+        "missing_provenance_or_metadata",
+    )
+    dim_counts = {d: 0 for d in dims_all}
+    verdict_counts = {"pass": 0, "needs_revision": 0, "reject": 0}
+    audit_items: list[dict[str, Any]] = []
+    salient_num_re = re.compile(
+        r"(?:\d+(?:,\d{3})*(?:\.\d+)?(?:e[+-]?\d+)?\s*(?:%|fold|x|×|K|mK|eV|meV|THz|GHz|MHz|kHz|Hz|nm|um|μm|mm|cm|mg|kg|mM|μM|nM|ms|hrs|dB|°C)\b|"
+        r"(?<![A-Za-z0-9_.])\d+\.\d+(?![A-Za-z0-9_.]))",
+        re.I,
+    )
+
+    for idx_i, raw in enumerate(claims_raw, start=1):
+        if isinstance(raw, str):
+            raw_obj: dict[str, Any] = {"claim": raw}
+        elif isinstance(raw, dict):
+            raw_obj = raw
+        else:
+            continue
+        cid = str(raw_obj.get("id") or f"C_{idx_i:03d}")
+        a = raw_obj.get("assertion") if isinstance(raw_obj.get("assertion"), dict) else raw_obj
+        p = raw_obj.get("provenance") if isinstance(raw_obj.get("provenance"), dict) else raw_obj
+        pub = raw_obj.get("pubinfo") if isinstance(raw_obj.get("pubinfo"), dict) else {}
+
+        subj = str(a.get("subject", "")).strip()
+        pred = str(a.get("predicate", "")).strip()
+        crel = str(a.get("canonical_relation", "")).strip()
+        obj = str(a.get("object", "")).strip()
+        cond = str(a.get("conditions", "")).strip()
+        pol = str(a.get("polarity", "positive")).strip().lower()
+        free_claim = str(raw_obj.get("claim") or raw_obj.get("text") or "").strip()
+        claim_text = free_claim or " ".join(x for x in (subj, pred, obj, cond) if x)
+
+        quote = str(p.get("evidence_quote") or p.get("quote_hint") or "").strip()
+        uid_ref = p.get("unit_id")
+        uid_list = [str(x).strip() for x in uid_ref] if isinstance(uid_ref, list) else ([str(uid_ref).strip()] if uid_ref else [])
+        matched_units = [unit_map[u] for u in uid_list if u in unit_map]
+        if not matched_units and units and (claim_text or quote):
+            q_probe = quote or claim_text
+            scored_u = sorted(
+                ((_score_unit_match(q_probe, str(u.get("text", ""))), u) for u in units if not u.get("is_reference")),
+                key=lambda x: x[0],
+                reverse=True,
+            )
+            matched_units = [u for sc, u in scored_u[:2] if sc > 1.0]
+
+        issues: list[dict[str, str]] = []
+        src_joined = " ".join(str(u.get("text", "")) for u in matched_units)
+        backing = f"{quote} {src_joined}".strip()
+        focus_text = quote if quote else src_joined
+
+        # 1. overbroad_or_compound
+        if len(claim_text) > 220 or len(_split_sentences_verbatim(claim_text)) >= 2 or OVERBROAD_COMPOUND_RE.search(f"{obj} {free_claim}"):
+            issues.append({
+                "dimension": "overbroad_or_compound",
+                "severity": "major",
+                "reproducible_basis": "Claim contains multi-sentence, semicolon, or contrast/compound markers requiring atomic splitting.",
+                "suggested_fix": "Split into separate atomic propositions referencing the same source unit_id.",
+            })
+        elif UNIVERSAL_OVERCLAIM_RE.search(claim_text) and cond in ("", "none_explicit"):
+            issues.append({
+                "dimension": "overbroad_or_compound",
+                "severity": "major",
+                "reproducible_basis": "Universal qualifier ('always'/'in all cases'/etc.) used without explicit scope or conditions.",
+                "suggested_fix": "Add exact experimental/dataset conditions and narrow quantifier to source scope.",
+            })
+
+        # 2. insufficient_or_ungrounded_evidence
+        if not quote and not matched_units:
+            issues.append({
+                "dimension": "insufficient_or_ungrounded_evidence",
+                "severity": "critical",
+                "reproducible_basis": "No evidence_quote provided and no matching source unit found in corpus_index.json.",
+                "suggested_fix": "Locate grounded unit via nanopub_tool.py locate or mark claim unsupported.",
+            })
+        else:
+            if quote and src_joined:
+                nq = _norm_match(quote)
+                ns = _norm_match(src_joined)
+                if nq not in ns and (len(nq) < 60 or nq[:40] not in ns or nq[-40:] not in ns):
+                    issues.append({
+                        "dimension": "insufficient_or_ungrounded_evidence",
+                        "severity": "critical",
+                        "reproducible_basis": "Provided evidence_quote is not grounded verbatim in the matched source unit.",
+                        "suggested_fix": "Replace with exact minimal substring from matched source unit.",
+                    })
+            if len(quote) > 450 and len(_split_sentences_verbatim(quote)) >= 3:
+                issues.append({
+                    "dimension": "insufficient_or_ungrounded_evidence",
+                    "severity": "minor",
+                    "reproducible_basis": f"evidence_quote spans {len(quote)} chars (>=3 sentences) instead of minimal sufficient span.",
+                    "suggested_fix": "Trim quote_hint to the 1-2 sentences directly supporting this assertion.",
+                })
+            claim_nums = [re.sub(r"[^0-9.eE+-]", "", m.group(0)).lower() for m in salient_num_re.finditer(claim_text)]
+            if claim_nums and backing:
+                norm_back = _norm_match(backing).replace(",", "")
+                miss_n = [n for n in claim_nums if n and n.rstrip("0").rstrip(".") not in norm_back and n not in norm_back]
+                if miss_n and str(p.get("evidence_level", "")) != "E2_table_or_derived":
+                    issues.append({
+                        "dimension": "insufficient_or_ungrounded_evidence",
+                        "severity": "critical",
+                        "reproducible_basis": f"Salient number(s) {miss_n} absent from matched source evidence.",
+                        "suggested_fix": "Align numbers with source text or mark unsupported/derived.",
+                    })
+            ev_lvl = str(p.get("evidence_level", "")).strip()
+            conf = p.get("confidence")
+            if HEDGE_TEXT_RE.search(focus_text) and (
+                crel in ("causes", "demonstrates") or (isinstance(conf, (int, float)) and conf >= 0.8 and ev_lvl != "E4_speculative")
+            ):
+                issues.append({
+                    "dimension": "insufficient_or_ungrounded_evidence",
+                    "severity": "major",
+                    "reproducible_basis": "Source evidence contains hedging cues (may/suggests/preliminary), inflated to definitive/high-confidence assertion.",
+                    "suggested_fix": "Downgrade evidence_level to E4_speculative (confidence < 0.8) and preserve tentative modality.",
+                })
+
+        # 3. relation_or_direction_error
+        if crel and canonical_rels and (crel not in canonical_rels and not re.match(r"^domain:[a-z][a-z0-9_]{1,48}$", crel)):
+            issues.append({
+                "dimension": "relation_or_direction_error",
+                "severity": "major",
+                "reproducible_basis": f"canonical_relation {crel!r} is outside the 29-relation ontology and 'domain:<snake_case>'.",
+                "suggested_fix": "Map predicate to an ontology relation in references/relation_vocabulary.json.",
+            })
+        if pol == "positive" and focus_text and AUDIT_NEG_CUE_RE.search(focus_text) and not AUDIT_ANY_NEG_RE.search(claim_text):
+            issues.append({
+                "dimension": "relation_or_direction_error",
+                "severity": "major",
+                "reproducible_basis": "Positive polarity claimed against evidence containing explicit negation ('does not'/'fails to'/'并未').",
+                "suggested_fix": "Verify main-predicate polarity or split contrastive clauses cleanly.",
+            })
+        elif pol == "negative" and focus_text and not AUDIT_ANY_NEG_RE.search(focus_text):
+            issues.append({
+                "dimension": "relation_or_direction_error",
+                "severity": "major",
+                "reproducible_basis": "Negative polarity claimed despite absence of negation cues in evidence text.",
+                "suggested_fix": "Change polarity to 'positive' or re-check source unit.",
+            })
+        if crel in ("causes", "prevents") and focus_text and CORRELATION_CUE_RE.search(focus_text) and not re.search(r"\bcaus|induc|driv|led\s+to", focus_text, re.I):
+            issues.append({
+                "dimension": "relation_or_direction_error",
+                "severity": "major",
+                "reproducible_basis": "Causal relation ('causes'/'prevents') asserted from purely correlational phrasing.",
+                "suggested_fix": "Change canonical_relation to 'correlates_with'.",
+            })
+
+        # 4. subject_or_attribution_confusion
+        if subj.lower() in AUDIT_WEAK_PRONOUNS or obj.lower() in AUDIT_WEAK_PRONOUNS:
+            issues.append({
+                "dimension": "subject_or_attribution_confusion",
+                "severity": "critical",
+                "reproducible_basis": f"Generic pronoun entity used in subject/object ({subj!r} / {obj!r}).",
+                "suggested_fix": "Resolve pronoun to specific method, material, or entity name.",
+            })
+        owner = str(p.get("owner", "")).strip()
+        trans = str(p.get("transmission", "")).strip().lower()
+        tp_m = AUDIT_THIRD_PARTY_RE.search(focus_text) if focus_text else None
+        if tp_m and (owner == "paper_authors" or trans == "direct") and crel not in ("outperforms", "differs_from", "contradicts", "agrees_with"):
+            issues.append({
+                "dimension": "subject_or_attribution_confusion",
+                "severity": "major",
+                "reproducible_basis": f"Source text attributes finding to third-party work ({tp_m.group(1)}), conflicting with owner={owner!r}/transmission={trans!r}.",
+                "suggested_fix": f"Set owner='{tp_m.group(1)}', transmission='secondary', evidence_level='E3_secondary_reported'.",
+            })
+
+        # 5. missing_provenance_or_metadata
+        sid = str(p.get("source_id") or pub.get("source_id") or (matched_units[0]["source_id"] if matched_units else "")).strip()
+        meta_src = paper_meta.get(sid, {})
+        loc_type = str(p.get("location_type") or meta_src.get("location_type") or "").strip()
+        has_coord = bool(p.get("unit_id") or p.get("page") is not None or p.get("paragraph_id") or matched_units)
+        sec_val = str(p.get("section") or (matched_units[0].get("section") if matched_units else "")).strip()
+        if not has_coord or not sec_val or sec_val == "see_page_context":
+            issues.append({
+                "dimension": "missing_provenance_or_metadata",
+                "severity": "major",
+                "reproducible_basis": "Missing valid coordinate (unit_id/page/paragraph_id) or section anchor.",
+                "suggested_fix": "Bind to a valid unit_id from corpus_index.json.",
+            })
+        if loc_type == "paragraph_id" and p.get("page") is not None:
+            issues.append({
+                "dimension": "missing_provenance_or_metadata",
+                "severity": "critical",
+                "reproducible_basis": f"JATS/paragraph_id source {sid!r} fabricated PDF page={p.get('page')!r}.",
+                "suggested_fix": "Remove 'page' and cite 'source_id' + 'paragraph_id' only.",
+            })
+        if pub and (not pub.get("paper_title") or not pub.get("identifier") or not pub.get("authors")):
+            issues.append({
+                "dimension": "missing_provenance_or_metadata",
+                "severity": "major",
+                "reproducible_basis": "pubinfo is missing paper_title, authors, or identifier.",
+                "suggested_fix": "Hydrate pubinfo deterministically from corpus_index.json via export.",
+            })
+
+        for iss in issues:
+            dim_counts[iss["dimension"]] += 1
+        sevs = {iss["severity"] for iss in issues}
+        verdict = "reject" if "critical" in sevs else ("needs_revision" if issues else "pass")
+        verdict_counts[verdict] += 1
+
+        unit_hints = []
+        for u in matched_units[:2]:
+            min_q = _extract_minimal_evidence_span(
+                str(u.get("text", "")), subj or free_claim, pred, obj, cond, is_table=bool(u.get("is_table"))
+            )
+            unit_hints.append({
+                "unit_id": u["unit_id"],
+                "source_id": u.get("source_id"),
+                "coord": _format_coord(u),
+                "section": u.get("section"),
+                "minimal_quote": min_q,
+            })
+
+        audit_items.append({
+            "id": cid,
+            "verdict": verdict,
+            "issues": issues,
+            "matched_units": unit_hints,
+        })
+
+    out_report = {
+        "ok": True,
+        "total_claims": len(audit_items),
+        "verdict_counts": verdict_counts,
+        "summary_by_dimension": dim_counts,
+        "items": audit_items,
+    }
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(out_report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(out_report, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Nanopublication substrate & compiler CLI (ingest, locate, export).")
+    parser = argparse.ArgumentParser(description="Nanopublication substrate & compiler CLI (ingest, locate, audit, export).")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ing = sub.add_parser("ingest", help="Ingest PDF/JATS/Markdown inputs into unit-indexed corpus & skeleton result.")
@@ -2260,13 +2855,22 @@ def main() -> int:
     p_loc.add_argument("--include-refs", action="store_true")
     p_loc.set_defaults(func=cmd_locate)
 
-    p_exp = sub.add_parser("export", help="Hydrate compact draft or re-sync result.json to JSON-LD, TriG, and report.")
+    p_aud = sub.add_parser("audit", help="Run 5-dimension quality diagnostics on candidate claims or existing exports.")
+    p_aud.add_argument("--claims", type=Path, default=None, help="JSON file of candidate claims (list or dict).")
+    p_aud.add_argument("--case-json", type=Path, default=Path("/input/case.json"))
+    p_aud.add_argument("--result", type=Path, default=Path("/app/output/result.json"))
+    p_aud.add_argument("--index", type=Path, default=Path("/app/work/corpus_index.json"))
+    p_aud.add_argument("--out", type=Path, default=None)
+    p_aud.set_defaults(func=cmd_audit)
+
+    p_exp = sub.add_parser("export", help="Hydrate compact draft, auto-trim minimal quotes, dedup-merge, and sync JSON-LD/TriG.")
     p_exp.add_argument("--draft", type=Path, default=None, help="Compact LLM draft JSON with unit_id references.")
     p_exp.add_argument("--result", type=Path, default=None, help="Existing result.json to normalize & re-sync.")
     p_exp.add_argument("--index", type=Path, default=Path("/app/work/corpus_index.json"))
     p_exp.add_argument("--case-json", type=Path, default=Path("/input/case.json"))
     p_exp.add_argument("--output-dir", type=Path, default=Path("/app/output"))
     p_exp.add_argument("--status", type=str, default=None, choices=["partial", "completed"])
+    p_exp.add_argument("--no-dedup-merge", action="store_true", help="Disable deterministic deduplication and multi-evidence merge.")
     p_exp.set_defaults(func=cmd_export)
 
     args = parser.parse_args()
