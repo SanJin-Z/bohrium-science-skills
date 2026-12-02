@@ -1,0 +1,36 @@
+{
+  "description": "Reusable parameterized query specification templates for kg_tool.py query --spec",
+  "templates": [
+    {
+      "query_id": "Q1",
+      "question": "What are the 2-hop neighbors and experimental conditions of the focal method/material?",
+      "op": "neighbors",
+      "node": "<NODE_ID_OR_LABEL>",
+      "hops": 2
+    },
+    {
+      "query_id": "Q2",
+      "question": "What is the shortest evidence path connecting the primary method to the target benchmark/property?",
+      "op": "shortest-path",
+      "source": "<SOURCE_NODE_OR_LABEL>",
+      "target": "<TARGET_NODE_OR_LABEL>"
+    },
+    {
+      "query_id": "Q3",
+      "question": "Which shared concepts bridge both papers and which instances were intentionally kept separate due to differing conditions?",
+      "op": "cross-paper-bridge"
+    },
+    {
+      "query_id": "Q4",
+      "question": "Which cross-paper or intra-paper relations conflict, contradict, or exhibit homonym collisions?",
+      "op": "conflicts"
+    },
+    {
+      "query_id": "Q5",
+      "question": "Filter all outperform/contradict comparisons from a specific paper or condition.",
+      "op": "filter-edges",
+      "relation": ["outperforms", "compares", "contradicts"],
+      "source_id": "<OPTIONAL_SOURCE_ID>"
+    }
+  ]
+}

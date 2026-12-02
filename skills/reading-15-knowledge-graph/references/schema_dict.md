@@ -1,29 +1,45 @@
 # Schema Dictionary — Reading 15 Knowledge Graph
 
-## 1. Graph Core Entities & Relations
+## 1. Per-Paper Compact Draft (`/app/work/kg_S1.json`, `kg_S2.json`)
+
+Write compact per-paper drafts referencing `unit_id` from `/app/work/reading_pack.md`; `kg_tool.py merge` hydrates exact coordinates, verbatim `evidence_snippet`s, and `N_NNN` IDs:
+
+```json
+{
+  "source_id": "S1",
+  "nodes": [
+    {"id": "S1_N1", "label": "GraphSAGE", "entity_type": "method", "aliases": ["inductive GraphSAGE"], "unit_id": "U002", "quote_hint": "GraphSAGE outperforms GCN on PPI benchmarks"}
+  ],
+  "edges": [
+    {"id": "S1_E1", "source": "S1_N1", "target": "S1_N2", "relation": "outperforms", "conditions": "on PPI benchmark", "attribution": "author_claim", "evidence_level": "E1_direct_explicit", "unit_id": "U002", "quote_hint": "GraphSAGE outperforms GCN on PPI benchmarks"}
+  ],
+  "uncertain_relations": [],
+  "homonym_conflicts": []
+}
+```
+
+## 2. Canonical Merged KG (`knowledge_graph.json`)
 
 - **`nodes[]`**:
-  - `id`: Stable `N_NNN` identifier (preserved across `--mode merge`).
-  - `label`: Canonical entity label (never an author/affiliation header, journal name, or generic stopword).
-  - `entity_type`: One of `method_or_model`, `material`, `dataset_or_benchmark`, `metric`, `researcher`, `concept_or_term`.
-  - `aliases`: List of aligned surface forms (e.g., `["Graph Neural Network", "GNN"]`).
-  - `provenance[]`: List of source anchors:
-    - PDF/text corpus: `{paper_id, page, section, evidence_snippet}`
-    - JATS/manifest corpus: `{paper_id, source_id, paragraph_id, section, evidence_snippet}` (never fabricates `page`).
+  - `id`: Stable `N_NNN` identifier (preserved across incremental `merge`).
+  - `label`: Canonical entity label (`researcher`, `material`, `method`, `task`, `dataset_or_benchmark`, `metric`, `experimental_condition`, `finding_or_claim`, or `domain:<snake_case>`). Never duplicate an `(label, entity_type)` pair without registering it in `non_merge_records` or `homonym_conflicts`.
+  - `aliases`: Surface variants and acronyms.
+  - `provenance[]`: List of source anchors with `unit_id`, `source_id`, `location_type` (`"paragraph_id"` | `"pdf_page"` | `"line_range"`), native coordinate (`paragraph_id` for JATS/JSON — **never** `page`! — or `page` for PDF), `section`, and verbatim `evidence_snippet`.
 - **`edges[]`**:
-  - `id`: `E_NNN` identifier.
-  - `source`, `target`: Valid `N_NNN` node IDs.
-  - `relation`: Controlled relation (`outperforms`, `compares`, `evaluated_on`, `improves`, `uses`, `supports`, `contradicts`, `derived_from`, or `domain:<snake_case>`).
-  - `conditions`: Explicit experimental/dataset/parameter conditions or `"none_explicit"`.
-  - `attribution`: `"author_claim"` (paper's own finding or baseline comparison) vs. `"reported_prior_work"` (secondary citation).
-  - `evidence_strength`: `"E1_explicit"` (direct verb-supported edge) or `"E2_inferred"`.
-  - `provenance`: Single-source anchor object matching the corpus `location_type`.
-- **`alias_map[]`**: `{canonical, aliases, merge_basis, page | paragraph_id}` documenting why terms were aligned.
-- **`uncertain_relations[]`**: `{source, target, paper_id, page | paragraph_id, reason, evidence_snippet}` for co-occurrences without explicit typed relation verbs.
-- **`homonym_conflicts[]`**: Records same-acronym, different-expansion collisions (`acronym`, `expansions`, `detail`) where auto-merge was explicitly skipped.
+  - `id`: `E_NNN`; `source`, `target`: valid `N_NNN` IDs.
+  - `relation`: `outperforms`, `compares`, `evaluated_on`, `improves`, `increases`, `decreases`, `uses`, `supports`, `contradicts`, `derived_from`, `measures`, `achieves`, `correlates_with`, or `domain:<snake_case>`.
+  - `conditions`: Explicit physical/dataset/parameter applicability (`"none_explicit"` if none stated).
+  - `attribution`: `"author_claim"` vs. `"reported_prior_work"`.
+  - `evidence_level`: `"E1_direct_explicit"`, `"E2_table_or_derived"`, `"E3_secondary_reported"`, or `"E4_speculative"`.
+  - `provenance`: Single-source anchor object matching the paper's `location_type`.
+- **`merge_records[]`**: `{kept_id, canonical_label, merged_from[], rationale, evidence_units[]}` documenting justified cross-paper alignments.
+- **`non_merge_records[]`**: `{labels_or_ids[], shared_term, reason, rationale}` explicitly explaining why distinct physical samples, model instances, experimental conditions, or homonyms sharing a term were **kept separate**.
+- **`homonym_conflicts[]`**: Collisions where identical acronyms/short forms map to incompatible expansions or entity types.
+- **`uncertain_relations[]`**: Weak/hedged co-occurrences without explicit typed relation verbs.
+- **`queries[]`**: Executed parameterized graph queries (`query_id`, `question`, `op`, `params`, `status`, `matched_node_ids`, `matched_node_labels`, `matched_edges`, `paths`, `supporting_evidence`, `unanswered_or_uncertain`).
 
-## 2. Incremental Merge, Queries & Top-Level `result.json`
+## 3. Exports & Audit Fields
 
-- **`merge_log`**: `{added_nodes, merged_nodes, added_edges, merged_details, conflicts, homonym_conflicts}` emitted during multi-paper `--mode build` or `--mode merge`.
-- **`queries[]`**: 4 executed queries (`Q1` hub 1-hop neighborhood, `Q2` comparative/conflicting subgraph, `Q3` secondary prior-work & uncertain relations, `Q4` cross-paper shared entity bridge or 2-hop trace), each carrying `query_id`, `query`, `status`, `matched_node_ids`, `matched_edges`.
-- **Top-level `result.json`**: Preserves `case_id` and all `output_contract` keys alongside `status` (`completed` / `partial` / `failed`), `sources`, `nodes`, `edges`, `alias_map`, `uncertain_relations`, `queries`, `knowledge_graph_path`, `uncertainty` (combining extraction warnings, `homonym_conflicts`, and `cross_paper_relation_conflict`), and `change_records`.
+- **`result.json`**: Highest-priority preservation of `case_id` and every declared `output_contract` key, `status` (`"in_progress"` -> `"partial"` -> `"completed"`), isolated per-paper `sources`, KG arrays, `kg_path`, `graphml_path`, `summary_path`, `uncertainty`, and `change_records`.
+- **`knowledge_graph.graphml`**: Directed GraphML XML readable by NetworkX / Gephi / Cytoscape.
+- **`kg_summary.md`**: Markdown summary of nodes, merge/non-merge guardrails, conflicts, and executed queries.

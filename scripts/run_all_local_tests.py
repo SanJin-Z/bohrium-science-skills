@@ -70,16 +70,77 @@ def setup_and_test_skill(name: str) -> dict[str, Any]:
         ]
     elif name == "reading-14-nanopublication":
         write_json(inp / "case.json", {"case_id": "test-r14", "pdf_path": str(sample_pdf), "output_contract": {"case_id": "", "nanopubs": [], "pubinfo": {}, "status": "", "sources": [], "uncertainty": [], "change_records": []}})
-        cmds = [
-            [str(skill_dir / "scripts/build_nanopub.py"), "--case-json", str(inp / "case.json"), "--work-dir", str(wrk), "--output-dir", str(out)],
-            [str(skill_dir / "scripts/verify_nanopub.py"), "--case-json", str(inp / "case.json"), "--pages-json", str(wrk / "source_pages.json"), "--jsonld", str(out / "nanopubs.jsonld"), "--result", str(out / "result.json")],
-        ]
+        tool_py = skill_dir / "scripts/nanopub_tool.py"
+        ver_py = skill_dir / "scripts/verify_nanopub.py"
+        step_results = []
+        rc1, m1 = run_cmd([str(tool_py), "ingest", "--case-json", str(inp / "case.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
+        step_results.append({"cmd": "ingest", "rc": rc1, "tail": m1[-200:]})
+        # Negative gate: ingest skeleton status='in_progress' MUST fail verify --strict
+        rc_neg, m_neg = run_cmd([str(ver_py), "--case-json", str(inp / "case.json"), "--index", str(wrk / "corpus_index.json"), "--result", str(out / "result.json"), "--strict"])
+        step_results.append({"cmd": "verify_negative_in_progress", "rc": rc_neg, "must_fail_ok": rc_neg != 0})
+        if rc1 != 0 or rc_neg == 0:
+            return {"skill": name, "ok": False, "steps": step_results}
+        # Mock-LLM locate + compact draft using real unit_ids
+        rc_loc, m_loc = run_cmd([str(tool_py), "locate", "--index", str(wrk / "corpus_index.json"), "--query", "responsibility gap"])
+        loc_data = json.loads(m_loc) if m_loc.strip().startswith("{") else {}
+        hits = loc_data.get("hits", [])
+        uid_1 = hits[0]["unit_id"] if hits else "U001"
+        idx_units = [u for u in json.loads((wrk / "corpus_index.json").read_text(encoding="utf-8")).get("units", []) if not u.get("is_reference")]
+        uid_2 = idx_units[min(2, len(idx_units) - 1)]["unit_id"] if idx_units else uid_1
+        write_json(wrk / "draft_nanopubs.json", {
+            "case_id": "test-r14",
+            "nanopubs": [
+                {
+                    "id": "NP_001", "unit_id": uid_1,
+                    "assertion": {"subject": "Autonomous learning automata", "predicate": "create", "canonical_relation": "causes", "object": "responsibility gap for machine actions", "polarity": "positive"},
+                    "owner": "paper_authors", "reported_by": "paper_authors", "transmission": "direct", "evidence_level": "E1_direct_explicit",
+                    "confidence_basis": "Core thesis explicitly grounded in located unit.",
+                },
+                {
+                    "id": "NP_002", "unit_id": uid_2,
+                    "assertion": {"subject": "Traditional responsibility ascription", "predicate": "depends_on", "canonical_relation": "depends_on", "object": "manufacturer or operator control over machine behavior", "polarity": "positive"},
+                    "owner": "paper_authors", "reported_by": "paper_authors", "transmission": "direct", "evidence_level": "E1_direct_explicit",
+                    "confidence_basis": "Directly stated control precondition grounded in indexed unit.",
+                },
+            ],
+        })
+        rc_exp, m_exp = run_cmd([str(tool_py), "export", "--draft", str(wrk / "draft_nanopubs.json"), "--index", str(wrk / "corpus_index.json"), "--case-json", str(inp / "case.json"), "--output-dir", str(out), "--status", "completed"])
+        rc_ver, m_ver = run_cmd([str(ver_py), "--case-json", str(inp / "case.json"), "--index", str(wrk / "corpus_index.json"), "--jsonld", str(out / "nanopubs.jsonld"), "--trig", str(out / "nanopubs.trig"), "--result", str(out / "result.json"), "--strict"])
+        step_results.extend([{"cmd": "locate", "rc": rc_loc}, {"cmd": "export", "rc": rc_exp, "tail": m_exp[-200:]}, {"cmd": "verify_strict", "rc": rc_ver, "tail": m_ver[-200:]}])
+        return {"skill": name, "ok": rc_loc == 0 and rc_exp == 0 and rc_ver == 0, "steps": step_results}
     elif name == "reading-15-knowledge-graph":
         write_json(inp / "case.json", {"case_id": "test-r15", "pdf_path": str(sample_pdf), "output_contract": {"case_id": "", "nodes": [], "edges": [], "queries": [], "status": "", "sources": [], "uncertainty": [], "change_records": []}})
-        cmds = [
-            [str(skill_dir / "scripts/kg_engine.py"), "--mode", "build", "--case-json", str(inp / "case.json"), "--work-dir", str(wrk), "--output-dir", str(out)],
-            [str(skill_dir / "scripts/verify_kg.py"), "--case-json", str(inp / "case.json"), "--pages-json", str(wrk / "source_pages.json"), "--kg", str(out / "knowledge_graph.json"), "--result", str(out / "result.json")],
-        ]
+        tool_py = skill_dir / "scripts/kg_tool.py"
+        ver_py = skill_dir / "scripts/verify_kg.py"
+        step_results = []
+        rc1, m1 = run_cmd([str(tool_py), "ingest", "--case-json", str(inp / "case.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
+        step_results.append({"cmd": "ingest", "rc": rc1, "tail": m1[-200:]})
+        # Negative gate: ingest skeleton status='in_progress' MUST fail verify_kg --strict
+        rc_neg, m_neg = run_cmd([str(ver_py), "--case-json", str(inp / "case.json"), "--index", str(wrk / "corpus_index.json"), "--kg", str(out / "result.json"), "--result", str(out / "result.json"), "--strict"])
+        step_results.append({"cmd": "verify_negative_in_progress", "rc": rc_neg, "must_fail_ok": rc_neg != 0})
+        if rc1 != 0 or rc_neg == 0:
+            return {"skill": name, "ok": False, "steps": step_results}
+        idx_units = [u for u in json.loads((wrk / "corpus_index.json").read_text(encoding="utf-8")).get("units", []) if not u.get("is_reference")]
+        u1 = idx_units[0]["unit_id"] if idx_units else "U001"
+        u2 = idx_units[min(2, len(idx_units) - 1)]["unit_id"] if idx_units else u1
+        write_json(wrk / "kg_S1.json", {
+            "source_id": "S1",
+            "nodes": [
+                {"id": "S1_N1", "label": "Learning Automata", "entity_type": "method", "aliases": ["learning automata", "neural networks"], "unit_id": u1},
+                {"id": "S1_N2", "label": "Responsibility Gap", "entity_type": "finding_or_claim", "aliases": ["responsibility gap"], "unit_id": u1},
+                {"id": "S1_N3", "label": "Operator Control", "entity_type": "experimental_condition", "aliases": ["reduced control"], "unit_id": u2},
+            ],
+            "edges": [
+                {"source": "S1_N1", "target": "S1_N2", "relation": "domain:creates_gap", "conditions": "when machine behavior cannot be predicted", "attribution": "author_claim", "unit_id": u1},
+                {"source": "S1_N2", "target": "S1_N3", "relation": "derived_from", "conditions": "reduced operator control", "attribution": "author_claim", "unit_id": u2},
+            ],
+        })
+        rc_m, m_m = run_cmd([str(tool_py), "merge", "--base", str(wrk / "kg_S1.json"), "--index", str(wrk / "corpus_index.json"), "--out", str(out / "knowledge_graph.json"), "--audit"])
+        rc_q, m_q = run_cmd([str(tool_py), "query", "--kg", str(out / "knowledge_graph.json"), "--preset", "all", "--update-kg"])
+        rc_e, m_e = run_cmd([str(tool_py), "export", "--kg", str(out / "knowledge_graph.json"), "--case-json", str(inp / "case.json"), "--output-dir", str(out), "--status", "completed"])
+        rc_v, m_v = run_cmd([str(ver_py), "--case-json", str(inp / "case.json"), "--index", str(wrk / "corpus_index.json"), "--kg", str(out / "knowledge_graph.json"), "--result", str(out / "result.json"), "--graphml", str(out / "knowledge_graph.graphml"), "--strict"])
+        step_results.extend([{"cmd": "merge", "rc": rc_m}, {"cmd": "query", "rc": rc_q}, {"cmd": "export", "rc": rc_e}, {"cmd": "verify_strict", "rc": rc_v, "tail": m_v[-200:]}])
+        return {"skill": name, "ok": rc_m == 0 and rc_q == 0 and rc_e == 0 and rc_v == 0, "steps": step_results}
     elif name == "writing-02-polishing":
         (inp / "draft.md").write_text("# Introduction\n\nOur method may improve Graph Neural Network (GNN) accuracy by 12.5% on Benchmark-A [1]. However, it does not guarantee speedup on graphs > 10000 nodes.\n", encoding="utf-8")
         write_json(inp / "case.json", {"case_id": "test-w02", "manuscript_path": "draft.md", "output_contract": {"case_id": "", "polished_text": "", "edits": [], "glossary": [], "status": "", "sources": [], "uncertainty": [], "change_records": []}})

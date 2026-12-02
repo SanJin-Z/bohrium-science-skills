@@ -1,0 +1,1968 @@
+#!/usr/bin/env python3
+"""Nanopublication substrate & compiler CLI: adaptive ingest, deterministic locate, and hydrated export."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)\b")
+ARXIV_RE = re.compile(r"\barXiv:\s*(\d{4}\.\d{4,5}(?:v\d+)?)\b", re.I)
+YEAR_RE = re.compile(r"\b(19\d{2}|20[0-3]\d)\b")
+SUP_SUB_STRIP_RE = re.compile(r"[\^_]\{([^}]*)\}")
+CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+FIG_TABLE_RE = re.compile(r"\b(?:Table|Tab\.|Fig\.|Figure|Eq\.|Equation)\s*\d+[a-zA-Z]?\b|表\s*\d+|图\s*\d+")
+
+LIGATURES = {
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\u00ad": "",
+}
+COMPOUND_LEFT = {
+    "self", "non", "multi", "cross", "over", "under", "out",
+    "bi", "tri", "two", "three", "fine", "low", "high", "time",
+    "long", "short", "real", "end", "open", "close", "well", "best", "first",
+    "second", "third", "zero", "one", "few", "full", "half", "semi", "anti",
+    "meta", "inter", "intra", "super", "pseudo", "quasi", "auto", "bio", "geo",
+    "electro", "photo", "thermo", "magneto", "quantum", "spin", "thin", "thick",
+    "english", "french", "german", "chinese", "generator", "target", "task",
+    "step", "shift", "sequence", "attention", "dot", "scale", "state", "layer",
+    "rank", "data", "model", "large", "small", "inference", "feedback", "fold",
+    "cap", "bare", "exact", "closed", "ground", "context", "rule", "type",
+    "single", "double", "triple", "pair", "post",
+}
+COMPOUND_RIGHT_PREFIXES = (
+    "to-", "of-", "in-", "on-", "based", "free", "like", "level", "time",
+    "scale", "rate", "width", "length", "fold", "specific", "driven", "guided",
+    "conditioned", "trained", "training", "tuned", "tuning", "consistent",
+    "consistency", "agnostic", "layer", "dimensional", "order", "state",
+    "stage", "step", "way", "body", "particle", "spin", "band", "film",
+    "cap", "benchmark", "sequence", "reduce", "rank", "shot", "back", "term",
+    "wise", "class",
+)
+
+ARXIV_STAMP_RE = re.compile(r"^arXiv:\d{4}\.\d{4,5}(?:v\d+)?\s+\[[^\]]+\].*$")
+MASTHEAD_RE = re.compile(
+    r"(?:^第\s*\d+\s*卷|\bVol[\.．]\s*\d+|\bNo[\.．]\s*\d+|^\d{4}\s*年\s*\d+\s*月|"
+    r"^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[\.．,，\s]+\d{4}|"
+    r"^Studies\s+in\s+|^Journal\s+of\s+|^科学技术哲学研究$|^China\s+Academic\s+Journal)",
+    re.I,
+)
+PERMISSION_BOILERPLATE_RE = re.compile(
+    r"^(?:Provided\s+proper\s+attribution|permission\s+to\s+reproduce|reproduce\s+the\s+tables|"
+    r"Published\s+as\s+a\s+conference|Preprint\.?\s+Under\s+review)",
+    re.I,
+)
+SECTION_RE = re.compile(
+    r"^(?:#{1,4}\s+(.+)|"
+    r"(\d{1,2}(?:\.\d{1,2}){0,2})\.?\s+([A-Z\u4e00-\u9fff][^\n]{1,78})|"
+    r"([IVX]{1,4})\.\s+([A-Z][^\n]{1,78})|"
+    r"([A-H](?:\.\d{1,2})?)\.\s+([A-Z][^\n]{1,78})|"
+    r"([一二三四五六七八九十]+(?:、|\s+))([\u4e00-\u9fff][^\n]{1,50})|"
+    r"((?i:Abstract|Introduction|Background|Related\s+Work|Method(?:s|ology)?|"
+    r"Experiments?|Evaluation|Results?|Discussion|Conclusion(?:s)?|Limitations?|"
+    r"References|Bibliography|Acknowledgments?|Acknowledgements?|Author\s+Declarations|Data\s+Availability|Appendix)|"
+    r"[【［]?\s*(?:摘\s*要|引\s*言|绪\s*论|相关工作|研究方法|方\s*法|实\s*验|结\s*果|讨\s*论|结\s*论|局限性|参考文献|致\s*谢)\s*[】］]?))$"
+)
+INLINE_ZH_ABSTRACT_RE = re.compile(r"^[【［]?\s*摘\s*要\s*[】］]?\s*[:：]\s*(.+)$")
+PREFIX_NUM_RE = re.compile(r"^(\d{1,2}(?:\.\d{1,2}){0,2})\.?$")
+PREFIX_ROMAN_RE = re.compile(r"^([IVX]{1,4})\.$")
+PREFIX_ALPHA_RE = re.compile(r"^([A-H](?:\.\d{1,2})?)\.?$")
+PREFIX_ZH_RE = re.compile(r"^([一二三四五六七八九十]+)$")
+NON_CONTENT_SECTION_RE = re.compile(
+    r"(?:References|Bibliography|参考文献|Acknowledgments?|Acknowledgements?|致谢|Author\s+Declarations|Data\s+Availability|Funding)",
+    re.I,
+)
+APPENDIX_RESUME_RE = re.compile(r"^(?:Appendix\b|[A-H](?:\.\d{1,2})?\.\s+[A-Z]|[A-H]\s+[A-Z]{2,})", re.I)
+AIP_REF_START_RE = re.compile(r"^(?:\^\{)?1(?:\})?\s*[A-Z]\.\s+[A-Z]")
+PRL_REF_START_RE = re.compile(r"^\[1\]\s+[A-Z\u4e00-\u9fff]")
+STD_SINGLE_WORD_HEADINGS = {
+    "introduction", "background", "methods", "method", "methodology", "results",
+    "experiments", "experiment", "evaluation", "discussion", "conclusion",
+    "conclusions", "limitations", "limitation", "appendix", "conventions",
+    "acknowledgments", "acknowledgements", "references", "bibliography", "abstract",
+}
+UNIT_TOKENS = {"THz", "GHz", "MHz", "kHz", "Hz", "nm", "um", "mm", "cm", "mS", "eV", "meV", "K", "mK", "%"}
+AXIS_UNIT_RE = re.compile(r"\((?:THz|GHz|MHz|kHz|Hz|ps|ns|ms|mS|nm|um|mm|cm|eV|meV|K|mK|%)\)$")
+ZH_UNIT_PREFIX_RE = re.compile(r"^(?:年|月|日|世纪|个|次|条|种|项|章|节|页|倍|%|％)")
+URL_OR_BIB_RE = re.compile(r"(?:https?://|doi:|ISSN|ISBN|\bURL\b|\bPreprint\b|\barXiv:)", re.I)
+STOP_TAIL_WORDS = {
+    "the", "a", "an", "of", "in", "on", "to", "for", "and", "or", "with",
+    "that", "which", "from", "is", "are", "was", "were", "usually", "not", "be",
+}
+TABLE_HEADER_TOKENS = {
+    "configuration", "variant", "exact", "sctm", "metric", "dataset", "model",
+    "method", "baseline", "score", "accuracy", "auc", "time", "length",
+}
+KNOWN_PATH_KEYS = {
+    "pdf_path", "input_pdf", "source_path", "text_path", "file_path", "document_path",
+    "manifest_path", "papers", "documents", "files", "materials", "sources", "inputs",
+    "pdf_paths", "paths", "output_contract", "case_id",
+}
+
+OCR_MAX_PAGES = 6
+OCR_PAGE_TIMEOUT_S = 15
+OCR_TOTAL_BUDGET_S = 60.0
+OCR_DPI = 200
+CHUNK_CHAR_LIMIT = 28000
+CHUNK_THRESHOLD = 30000
+
+
+def _plain_text(s: str) -> str:
+    return SUP_SUB_STRIP_RE.sub(r"\1", s)
+
+
+def _normalize_ligatures(s: str) -> str:
+    for k, v in LIGATURES.items():
+        if k in s:
+            s = s.replace(k, v)
+    return s
+
+
+def _norm_match(s: str) -> str:
+    s = unicodedata.normalize("NFKC", _normalize_ligatures(s))
+    s = s.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+    s = s.replace("\u2018", "'").replace("\u2019", "'").replace("\u201c", '"').replace("\u201d", '"')
+    s = SUP_SUB_STRIP_RE.sub(r"\1", s)
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _safe_dehyphenate(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        left, right = m.group(1), m.group(2)
+        if left.lower() in COMPOUND_LEFT or "-" in right or right.lower().startswith(COMPOUND_RIGHT_PREFIXES):
+            return f"{left}-{right}"
+        return f"{left}{right}"
+
+    return re.sub(r"\b([A-Za-z]{2,})-\s*\n\s*([A-Za-z]{2,}(?:-[A-Za-z]+)*)", _repl, text)
+
+
+def _fix_inline_broken_hyphens(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        left, right = m.group(1), m.group(2)
+        if left.lower() in COMPOUND_LEFT or "-" in right or right.lower().startswith(COMPOUND_RIGHT_PREFIXES):
+            return f"{left}-{right}"
+        return f"{left}{right}"
+
+    return re.sub(r"\b([A-Za-z]{2,})-\s+([A-Za-z]{2,})\b", _repl, text)
+
+
+def _load_relation_vocabulary() -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    vp = Path(__file__).resolve().parent.parent / "references" / "relation_vocabulary.json"
+    if vp.is_file():
+        try:
+            data = json.loads(vp.read_text(encoding="utf-8"))
+            onto = data.get("canonical_ontology", {})
+            v2c = data.get("verb_to_canonical", {})
+            return (onto if isinstance(onto, dict) else {}), (v2c if isinstance(v2c, dict) else {})
+        except Exception:
+            pass
+    return {}, {}
+
+
+def _resolve_path(raw: str, base_dir: Path) -> Path:
+    p = Path(raw)
+    if p.is_absolute():
+        return p
+    rel = base_dir / p
+    if rel.exists():
+        return rel
+    inp = Path("/input") / p
+    return inp if inp.exists() else rel
+
+
+def _looks_garbled_page(txt: str) -> bool:
+    s = txt.strip()
+    if len(s) < 10:
+        return False
+    if re.search(r"/F\d+\s+\d+(?:\.\d+)?\s+Tf\b", s):
+        return True
+    if len(re.findall(r"\b(?:Tj|TJ|Td|Tm|Tf|Tw|Tc)\b", s)) >= 3:
+        return True
+    if len(re.findall(r"(?:###|@@@|\$\$\$|%%%|···)", s)) >= 3:
+        return True
+    bad_chars = sum(1 for ch in s if ch == "\ufffd" or (0xE000 <= ord(ch) <= 0xF8FF) or ord(ch) < 9 or (14 <= ord(ch) < 32))
+    if bad_chars / len(s) > 0.03:
+        return True
+    spam_chars = sum(1 for ch in s if ch in "#@$%·\ufffd")
+    if spam_chars / len(s) > 0.15:
+        return True
+    return False
+
+
+def _detect_running_headers_footers(pages_lines: list[list[str]]) -> set[str]:
+    if len(pages_lines) < 3:
+        return set()
+    norm_counts: dict[str, int] = {}
+    for lines in pages_lines:
+        non_empty = [ln.strip() for ln in lines if ln.strip()]
+        seen: set[str] = set()
+        for ln in non_empty[:2] + non_empty[-2:]:
+            if len(ln) > 120:
+                continue
+            norm = re.sub(r"\d+", "#", _plain_text(ln))
+            if norm not in seen:
+                seen.add(norm)
+                norm_counts[norm] = norm_counts.get(norm, 0) + 1
+    threshold = max(3, len(pages_lines) // 3)
+    return {k for k, v in norm_counts.items() if v >= threshold}
+
+
+def _strip_page_noise(text: str, repeated_norms: set[str], page_num: int) -> str:
+    kept: list[str] = []
+    lines = text.splitlines()
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if ARXIV_STAMP_RE.match(s) or MASTHEAD_RE.match(s) or PERMISSION_BOILERPLATE_RE.match(s):
+            continue
+        is_edge = idx < 3 or idx >= max(0, len(lines) - 3)
+        if repeated_norms and is_edge and s:
+            norm = re.sub(r"\d+", "#", _plain_text(s))
+            if norm in repeated_norms:
+                if page_num == 1 and idx < 3 and not re.search(r"(?:©|copyright|\bvol\.|\bno\.|第\s*\d+\s*卷|issn|doi:|^\d+$)", _plain_text(s), re.I):
+                    kept.append(ln)
+                    continue
+                continue
+        kept.append(ln)
+    return "\n".join(kept)
+
+
+def _format_dict_line(spans: list[dict[str, Any]]) -> str:
+    size_weights: dict[float, int] = {}
+    for sp in spans:
+        t = str(sp.get("text", ""))
+        if t.strip():
+            sz = round(float(sp.get("size", 0.0)), 1)
+            size_weights[sz] = size_weights.get(sz, 0) + len(t.strip())
+    if not size_weights:
+        return ""
+    dom_size = max(size_weights.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    y_vals = [float(sp.get("origin", (0.0, 0.0))[1]) for sp in spans if str(sp.get("text", "")).strip() and float(sp.get("size", 0.0)) >= dom_size - 0.5]
+    dom_y = sum(y_vals) / len(y_vals) if y_vals else 0.0
+
+    tokens: list[tuple[str, str]] = []
+    for sp in spans:
+        raw = _normalize_ligatures(str(sp.get("text", "")))
+        if not raw:
+            continue
+        sz = float(sp.get("size", 0.0))
+        flags = int(sp.get("flags", 0))
+        oy = float(sp.get("origin", (0.0, dom_y))[1])
+        stripped = raw.strip()
+        if stripped and len(stripped) <= 24 and sz <= dom_size * 0.86:
+            if oy <= dom_y - 1.2 or ((flags & 1) and oy <= dom_y + 0.2):
+                tokens.append(("sup", stripped))
+                continue
+            if oy >= dom_y + 0.8:
+                tokens.append(("sub", stripped))
+                continue
+        tokens.append(("txt", raw))
+
+    merged_parts: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        kind, val = tokens[idx]
+        if kind in ("sup", "sub"):
+            buf = [val]
+            j = idx + 1
+            while j < len(tokens):
+                nk, nv = tokens[j]
+                if nk == kind:
+                    buf.append(nv)
+                    j += 1
+                elif nk == "txt" and not nv.strip() and j + 1 < len(tokens) and tokens[j + 1][0] == kind:
+                    j += 1
+                else:
+                    break
+            marker = "^" if kind == "sup" else "_"
+            merged_parts.append(f"{marker}{{{''.join(buf)}}}")
+            idx = j
+        else:
+            merged_parts.append(val)
+            idx += 1
+    return "".join(merged_parts).rstrip()
+
+
+def _extract_fitz_page_text(page: Any, collect_vertical: list[str] | None = None) -> str:
+    pw = float(page.rect.width or 1.0)
+    ph = float(page.rect.height or 1.0)
+    pdict = page.get_text("dict") or {}
+    blocks_meta: list[dict[str, Any]] = []
+    deferred_footnotes: list[dict[str, Any]] = []
+    seen_zh_footer = False
+    for blk in pdict.get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        bx0, by0, bx1, by1 = blk.get("bbox", (0.0, 0.0, 0.0, 0.0))
+        lns: list[str] = []
+        for ln in blk.get("lines", []):
+            dir_vec = ln.get("dir", (1.0, 0.0))
+            if abs(float(dir_vec[1])) > 0.7:
+                if collect_vertical is not None:
+                    vt = "".join(str(sp.get("text", "")) for sp in ln.get("spans", [])).strip()
+                    if vt:
+                        collect_vertical.append(_normalize_ligatures(vt))
+                continue
+            ft = _format_dict_line(ln.get("spans", []))
+            if ft.strip():
+                lns.append(ft.rstrip())
+        if not lns:
+            continue
+        btxt = "\n".join(lns)
+        bplain = _plain_text(btxt).strip()
+        if (by1 <= ph * 0.085 or by0 >= ph * 0.915) and re.fullmatch(r"[-–—\s]*\d(?:\s*\d){0,3}[-–—\s]*", bplain):
+            continue
+        is_footer_meta = bool(re.match(r"^(?:【(?:收稿日期|基金项目|作者简介|通讯作者|修回日期)】|\^\{?[a-z]\)\})", btxt.strip()))
+        is_footer_cont = seen_zh_footer and by0 >= ph * 0.84 and by1 <= ph * 0.92 and len(bplain) <= 80
+        if by0 >= ph * 0.78 and (is_footer_meta or is_footer_cont):
+            if re.match(r"^【(?:收稿日期|基金项目|作者简介|通讯作者|修回日期)】", btxt.strip()):
+                seen_zh_footer = True
+            deferred_footnotes.append({"bbox": (float(bx0), float(by0), float(bx1), float(by1)), "text": btxt})
+            continue
+        blocks_meta.append({"bbox": (float(bx0), float(by0), float(bx1), float(by1)), "text": btxt})
+    if not blocks_meta:
+        if deferred_footnotes:
+            return "\n\n".join(b["text"] for b in deferred_footnotes)
+        return _normalize_ligatures((page.get_text("text") or "").strip())
+    wide = [
+        b for b in blocks_meta
+        if (b["bbox"][0] < pw * 0.35 and b["bbox"][2] > pw * 0.65)
+        or (
+            len(_plain_text(b["text"]).strip()) <= 40
+            and abs(((b["bbox"][0] + b["bbox"][2]) / 2.0) - pw / 2.0) < pw * 0.10
+            and (b["bbox"][2] - b["bbox"][0]) < pw * 0.35
+        )
+    ]
+    cols = [b for b in blocks_meta if b not in wide]
+    left = [b for b in cols if b["bbox"][2] <= pw * 0.54]
+    right = [b for b in cols if b["bbox"][2] > pw * 0.54]
+    if not (len(left) >= 2 and len(right) >= 2):
+        ordered = [b["text"] for b in sorted(blocks_meta, key=lambda b: (round(b["bbox"][1], 1), round(b["bbox"][0], 1)))]
+        ordered.extend(b["text"] for b in sorted(deferred_footnotes, key=lambda b: (b["bbox"][1], b["bbox"][0])))
+        return "\n\n".join(ordered)
+    wide.sort(key=lambda b: ((b["bbox"][1] + b["bbox"][3]) / 2.0, b["bbox"][1], b["bbox"][0]))
+    wide_cys = [(wb["bbox"][1] + wb["bbox"][3]) / 2.0 for wb in wide]
+    b_left: list[list[dict[str, Any]]] = [[] for _ in range(len(wide) + 1)]
+    b_right: list[list[dict[str, Any]]] = [[] for _ in range(len(wide) + 1)]
+    for b in left:
+        cy = (b["bbox"][1] + b["bbox"][3]) / 2.0
+        b_left[sum(1 for wcy in wide_cys if cy >= wcy)].append(b)
+    for b in right:
+        cy = (b["bbox"][1] + b["bbox"][3]) / 2.0
+        b_right[sum(1 for wcy in wide_cys if cy >= wcy)].append(b)
+    out: list[str] = []
+    for idx in range(len(wide) + 1):
+        out.extend(b["text"] for b in sorted(b_left[idx], key=lambda b: (b["bbox"][1], b["bbox"][0])))
+        out.extend(b["text"] for b in sorted(b_right[idx], key=lambda b: (b["bbox"][1], b["bbox"][0])))
+        if idx < len(wide):
+            out.append(wide[idx]["text"])
+    if deferred_footnotes:
+        deferred_footnotes.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
+        out.extend(b["text"] for b in deferred_footnotes)
+    return "\n\n".join(out)
+
+
+def _tesseract_langs() -> list[str]:
+    if not shutil.which("tesseract"):
+        return []
+    try:
+        p = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True, check=False, timeout=5)
+        if p.returncode == 0:
+            return [ln.strip() for ln in p.stdout.splitlines()[1:] if ln.strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _triage_pdf_page(text: str, page_obj: Any | None = None) -> tuple[str, dict[str, Any]]:
+    """Classify page into philref-inspired grades: A(clean), B(degraded), C(image/scanned), X(blank)."""
+    s = text.strip()
+    chars = len(s)
+    cjk_cnt = sum(1 for c in s if CJK_RE.match(c))
+    tokens = s.split()
+    short_cjk = sum(1 for t in tokens if t and all(CJK_RE.match(c) for c in t) and len(t) <= 2)
+    any_cjk = sum(1 for t in tokens if any(CJK_RE.match(c) for c in t))
+    cjk_spaced = (short_cjk / any_cjk) if any_cjk else 0.0
+    alnum = sum(1 for c in s if c.isalnum() or CJK_RE.match(c) or c.isspace())
+    alnum_ratio = alnum / max(chars, 1)
+    bad_cnt = sum(1 for c in s if c == "\ufffd" or (0xE000 <= ord(c) <= 0xF8FF))
+    bad_rate = bad_cnt / max(chars, 1)
+    img_cov = 0.0
+    if page_obj is not None:
+        try:
+            pw = float(page_obj.rect.width or 1.0)
+            ph = float(page_obj.rect.height or 1.0)
+            img_area = 0.0
+            for im in page_obj.get_image_info():
+                bx0, by0, bx1, by1 = im.get("bbox", (0, 0, 0, 0))
+                ix0, iy0 = max(0.0, float(bx0)), max(0.0, float(by0))
+                ix1, iy1 = min(pw, float(bx1)), min(ph, float(by1))
+                if ix1 > ix0 and iy1 > iy0:
+                    img_area += (ix1 - ix0) * (iy1 - iy0)
+            img_cov = min(img_area / max(pw * ph, 1.0), 1.0)
+        except Exception:
+            img_cov = 0.0
+
+    if chars < 10 and img_cov < 0.05:
+        grade = "X"
+    elif chars < 40:
+        grade = "C"
+    elif _looks_garbled_page(s) or bad_rate > 0.02 or alnum_ratio < 0.45 or (img_cov > 0.5 and chars < 800) or (cjk_cnt > 50 and cjk_spaced > 0.35):
+        grade = "B"
+    else:
+        grade = "A"
+    return grade, {
+        "grade": grade,
+        "chars": chars,
+        "alnum_ratio": round(alnum_ratio, 3),
+        "bad_char_rate": round(bad_rate, 4),
+        "img_cov": round(img_cov, 3),
+        "cjk_spaced": round(cjk_spaced, 3),
+    }
+
+
+def _discover_sources(case_data: dict[str, Any], base_dir: Path, explicit: Path | None) -> tuple[list[dict[str, Any]], dict[str, Path]]:
+    """Discover unique paper inputs (PDF, JATS XML/JSON, MD/TXT) without double-counting."""
+    entries: list[dict[str, Any]] = []
+    aux_xmls: dict[str, Path] = {}
+    seen_paths: set[Path] = set()
+    seen_ids: set[str] = set()
+
+    def _add(p: Path, meta: dict[str, Any] | None = None) -> None:
+        if not p.is_file():
+            return
+        rp = p.resolve()
+        if rp in seen_paths:
+            return
+        m = meta or {}
+        if p.name == "secondary-publisher.xml":
+            aux_xmls[str(m.get("source_id") or "secondary")] = p
+            return
+        sid = str(m.get("source_id") or m.get("id") or f"S{len(entries) + 1}").strip()
+        doi = str(m.get("doi") or "").strip().lower()
+        dedup_tag = f"doi:{doi}" if doi else f"path:{rp}"
+        if dedup_tag in seen_ids:
+            return
+        seen_paths.add(rp)
+        seen_ids.add(dedup_tag)
+        entries.append({
+            "path": p,
+            "source_id": sid,
+            "doi": m.get("doi", ""),
+            "title": m.get("title", ""),
+            "authors": m.get("authors", ""),
+            "year": str(m.get("year", "") or ""),
+            "version": str(m.get("version", "") or ""),
+        })
+
+    if explicit and explicit.is_file():
+        _add(explicit, {"source_id": "S1"})
+
+    manifest_cands: list[Path] = []
+    if isinstance(case_data.get("manifest_path"), str) and case_data["manifest_path"].strip():
+        manifest_cands.append(_resolve_path(case_data["manifest_path"].strip(), base_dir))
+    if base_dir.is_dir():
+        manifest_cands.append(base_dir / "corpus-manifest.json")
+    for mp in manifest_cands:
+        if mp.is_file():
+            try:
+                mdata = json.loads(mp.read_text(encoding="utf-8"))
+                items = mdata if isinstance(mdata, list) else (
+                    mdata.get("papers") or mdata.get("documents") or mdata.get("sources")
+                    or mdata.get("items") or mdata.get("entries") or mdata.get("materials") or mdata.get("corpus") or []
+                )
+                for idx, it in enumerate(items, start=1):
+                    if not isinstance(it, dict):
+                        continue
+                    for dk in ("file", "path", "material_path", "json_path", "pdf_path", "text_path", "xml_path"):
+                        dv = it.get(dk)
+                        if isinstance(dv, str) and dv.strip():
+                            _add(_resolve_path(dv.strip(), mp.parent), {**it, "source_id": it.get("source_id") or it.get("id") or f"S{idx}"})
+                            break
+            except Exception:
+                pass
+
+    for k in ("pdf_path", "input_pdf", "source_path", "text_path", "file_path", "document_path"):
+        v = case_data.get(k)
+        if isinstance(v, str) and v.strip():
+            _add(_resolve_path(v.strip(), base_dir))
+    for lk in ("papers", "documents", "files", "materials", "sources", "inputs", "pdf_paths", "paths"):
+        lv = case_data.get(lk)
+        if isinstance(lv, list):
+            for it in lv:
+                if isinstance(it, str) and it.strip():
+                    _add(_resolve_path(it.strip(), base_dir))
+                elif isinstance(it, dict):
+                    for dk in ("path", "file", "pdf_path", "source_path", "file_path", "text_path", "json_path", "xml_path"):
+                        dv = it.get(dk)
+                        if isinstance(dv, str) and dv.strip():
+                            _add(_resolve_path(dv.strip(), base_dir), it)
+                            break
+
+    if not entries and base_dir.is_dir():
+        prim = base_dir / "primary-material.json"
+        sec = base_dir / "secondary-material.json"
+        if prim.is_file() or sec.is_file():
+            if prim.is_file():
+                _add(prim, {"source_id": "primary-material"})
+            if sec.is_file():
+                _add(sec, {"source_id": "secondary-material"})
+            if (base_dir / "secondary-publisher.xml").is_file():
+                aux_xmls["secondary-material"] = base_dir / "secondary-publisher.xml"
+        else:
+            skip = {
+                "task.md", "case.json", "result.json", "nanopubs.jsonld", "nanopubs.trig",
+                "source_pages.json", "corpus_index.json", "draft_nanopubs.json", "corpus-manifest.json",
+            }
+            for ext in ("*.pdf", "*.json", "*.xml", "*.md", "*.txt"):
+                for p in sorted(base_dir.rglob(ext)):
+                    if p.name not in skip:
+                        _add(p)
+
+    # Disambiguate duplicate source_ids if any
+    seen_sids: set[str] = set()
+    for idx, e in enumerate(entries, start=1):
+        sid = e["source_id"]
+        if sid in seen_sids:
+            sid = f"S{idx}_{sid}"
+            e["source_id"] = sid
+        seen_sids.add(sid)
+    return entries, aux_xmls
+
+
+def _load_json_material(src: Path, meta: dict[str, Any]) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
+    data = json.loads(src.read_text(encoding="utf-8", errors="replace"))
+    units: list[dict[str, Any]] = []
+
+    def _push(pid: str | None, sec: str, text: str, idx: int) -> None:
+        cleaned = _safe_dehyphenate(_normalize_ligatures(text)).strip()
+        if cleaned:
+            units.append({
+                "page": None,
+                "paragraph_id": pid or f"para_{idx}",
+                "section": sec or "Body",
+                "text": cleaned,
+                "garbled": False,
+                "grade": "A",
+            })
+
+    if isinstance(data, dict):
+        if not meta.get("title") and isinstance(data.get("title"), str):
+            meta["title"] = data["title"]
+        if not meta.get("doi") and isinstance(data.get("doi"), str):
+            meta["doi"] = data["doi"]
+        if not meta.get("authors") and data.get("authors"):
+            a = data["authors"]
+            meta["authors"] = ", ".join(str(x) for x in a) if isinstance(a, list) else str(a)
+        paras = data.get("paragraphs") or data.get("blocks") or []
+        if isinstance(paras, list) and paras:
+            for idx, it in enumerate(paras, start=1):
+                if isinstance(it, dict):
+                    _push(
+                        str(it.get("paragraph_id") or it.get("id") or f"para_{idx}"),
+                        str(it.get("section") or it.get("sec") or "Body"),
+                        str(it.get("text") or it.get("content") or ""),
+                        idx,
+                    )
+                elif isinstance(it, str):
+                    _push(f"para_{idx}", "Body", it, idx)
+        elif isinstance(data.get("sections"), list):
+            cnt = 0
+            for sec_obj in data["sections"]:
+                if not isinstance(sec_obj, dict):
+                    continue
+                stitle = str(sec_obj.get("title") or sec_obj.get("heading") or "Body")
+                for p in sec_obj.get("paragraphs", []):
+                    cnt += 1
+                    if isinstance(p, dict):
+                        _push(str(p.get("paragraph_id") or p.get("id") or f"para_{cnt}"), stitle, str(p.get("text") or ""), cnt)
+                    elif isinstance(p, str):
+                        _push(f"para_{cnt}", stitle, p, cnt)
+    elif isinstance(data, list):
+        for idx, it in enumerate(data, start=1):
+            if isinstance(it, dict):
+                _push(
+                    str(it.get("paragraph_id") or it.get("id") or f"para_{idx}"),
+                    str(it.get("section") or "Body"),
+                    str(it.get("text") or it.get("content") or ""),
+                    idx,
+                )
+    unc = [] if units else [{"page": None, "issue": "empty_json_material", "detail": f"No paragraphs in {src.name}."}]
+    return units, "jats_json", unc
+
+
+def _load_jats_xml(src: Path) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
+    tree = ET.parse(str(src))
+    root = tree.getroot()
+    units: list[dict[str, Any]] = []
+
+    def _render_elem(el: ET.Element) -> str:
+        parts: list[str] = []
+        if el.text:
+            parts.append(el.text)
+        for ch in el:
+            ctag = ch.tag.split("}")[-1].lower()
+            inner = _render_elem(ch)
+            if ctag == "sup" and inner.strip():
+                parts.append(f"^{{{inner.strip()}}}")
+            elif ctag == "sub" and inner.strip():
+                parts.append(f"_{{{inner.strip()}}}")
+            else:
+                parts.append(inner)
+            if ch.tail:
+                parts.append(ch.tail)
+        return "".join(parts)
+
+    def _walk(elem: ET.Element, cur_sec: str) -> None:
+        tag = elem.tag.split("}")[-1].lower()
+        if tag in ("ref-list", "ack", "fn-group"):
+            return
+        if tag == "sec":
+            t_el = None
+            for ch in elem:
+                if ch.tag.split("}")[-1].lower() == "title":
+                    t_el = ch
+                    break
+            if t_el is not None:
+                st = "".join(t_el.itertext()).strip()
+                if st:
+                    cur_sec = st
+        if tag == "p":
+            txt = _safe_dehyphenate(_normalize_ligatures(" ".join(_render_elem(elem).split()))).strip()
+            if txt:
+                pid = elem.attrib.get("id") or elem.attrib.get("{http://www.w3.org/XML/1998/namespace}id") or f"p_{len(units) + 1}"
+                units.append({"page": None, "paragraph_id": pid, "section": cur_sec, "text": txt, "garbled": False, "grade": "A"})
+            return
+        for ch in elem:
+            _walk(ch, cur_sec)
+
+    _walk(root, "Body")
+    return units, "jats_xml", []
+
+
+def _load_source_pages(entry: dict[str, Any]) -> tuple[list[dict[str, Any]], str, str, list[dict[str, Any]], dict[str, Any]]:
+    src: Path = entry["path"]
+    ext = src.suffix.lower()
+    uncertainty: list[dict[str, Any]] = []
+    meta_hints: dict[str, Any] = {"vertical_lines": [], "page1_raw_lines": [], "pdf_metadata": {}, "page1_title_cands": [], "triage_summary": {}}
+
+    if ext == ".json":
+        units, backend, unc = _load_json_material(src, entry)
+        return units, backend, "paragraph_id", unc, meta_hints
+    if ext == ".xml":
+        units, backend, unc = _load_jats_xml(src)
+        return units, backend, "paragraph_id", unc, meta_hints
+    if ext != ".pdf":
+        raw_txt = _safe_dehyphenate(_normalize_ligatures(src.read_text(encoding="utf-8", errors="replace").strip()))
+        garbled = _looks_garbled_page(raw_txt)
+        if len(raw_txt) < 20:
+            uncertainty.append({"page": None, "issue": "low_text_or_scanned_page", "detail": "Source text has <20 characters."})
+        elif garbled:
+            uncertainty.append({"page": None, "issue": "garbled_or_mojibake_text", "detail": "Source text appears corrupted or mojibake."})
+        lines = raw_txt.splitlines()
+        paras: list[dict[str, Any]] = []
+        buf: list[str] = []
+        start_ln = 1
+        cur_sec = "Body"
+        for idx, ln in enumerate(lines, start=1):
+            st = ln.strip()
+            if not st:
+                if buf:
+                    paras.append({"page": None, "line_range": [start_ln, idx - 1], "paragraph_id": f"L{start_ln}-L{idx - 1}", "section": cur_sec, "text": " ".join(buf), "garbled": garbled, "grade": "B" if garbled else "A"})
+                    buf = []
+                start_ln = idx + 1
+            elif st.startswith("#"):
+                if buf:
+                    paras.append({"page": None, "line_range": [start_ln, idx - 1], "paragraph_id": f"L{start_ln}-L{idx - 1}", "section": cur_sec, "text": " ".join(buf), "garbled": garbled, "grade": "B" if garbled else "A"})
+                    buf = []
+                cur_sec = st.lstrip("#").strip() or cur_sec
+                start_ln = idx + 1
+            else:
+                if not buf:
+                    start_ln = idx
+                buf.append(st)
+        if buf:
+            paras.append({"page": None, "line_range": [start_ln, len(lines)], "paragraph_id": f"L{start_ln}-L{len(lines)}", "section": cur_sec, "text": " ".join(buf), "garbled": garbled, "grade": "B" if garbled else "A"})
+        if not paras and raw_txt:
+            paras = [{"page": None, "line_range": [1, max(1, len(lines))], "paragraph_id": f"L1-L{max(1, len(lines))}", "section": "Body", "text": raw_txt, "garbled": garbled, "grade": "B" if garbled else "A"}]
+        meta_hints["page1_raw_lines"] = [ln.strip() for ln in raw_txt.splitlines()[:15] if ln.strip()]
+        return paras, "plain_text", "line_range", uncertainty, meta_hints
+
+    # PDF path with philref A/B/C/X triage + pdftotext/OCR bounded fallback
+    try:
+        import fitz
+
+        doc = fitz.open(str(src))
+        if doc.is_encrypted and doc.needs_pass:
+            return [], "fitz", "pdf_page", [{"page": None, "issue": "encrypted_pdf", "detail": f"Encrypted PDF: {src.name}."}], meta_hints
+        meta_hints["pdf_metadata"] = {k: str(v).strip() for k, v in (doc.metadata or {}).items() if v}
+        has_pdftotext = bool(shutil.which("pdftotext"))
+        tess_langs = _tesseract_langs()
+        has_tess = bool(tess_langs)
+        ocr_used = 0
+        ocr_elapsed = 0.0
+        ocr_capped_pages: list[int] = []
+        raw_pages: list[str] = []
+        page_grades: list[dict[str, Any]] = []
+
+        for i, p in enumerate(doc):
+            pno = i + 1
+            verts: list[str] = []
+            raw = _extract_fitz_page_text(p, collect_vertical=verts if i == 0 else None)
+            if i == 0:
+                meta_hints["vertical_lines"] = verts
+                h0 = float(p.rect.height or 1000.0)
+                cands: list[tuple[float, float, str]] = []
+                for blk in (p.get_text("dict") or {}).get("blocks", []):
+                    if blk.get("type") != 0:
+                        continue
+                    for ln in blk.get("lines", []):
+                        bb = ln.get("bbox", (0, 0, 0, 0))
+                        dv = ln.get("dir", (1.0, 0.0))
+                        if abs(float(dv[1])) > 0.7 or bb[1] > h0 * 0.50:
+                            continue
+                        t = _format_dict_line(ln.get("spans", [])).strip()
+                        tp = _plain_text(t)
+                        if (
+                            len(tp) >= 4
+                            and not re.match(r"^(?:doi:|http|arxiv:|©|vol\.|no\.|第\s*\d+\s*卷|【)", tp, re.I)
+                            and not PERMISSION_BOILERPLATE_RE.match(tp)
+                            and not MASTHEAD_RE.match(tp)
+                        ):
+                            msz = max((float(sp.get("size", 0.0)) for sp in ln.get("spans", [])), default=0.0)
+                            cands.append((round(msz, 1), bb[1], t))
+                meta_hints["page1_title_cands"] = cands
+
+            cleaned = _safe_dehyphenate(_normalize_ligatures(raw)).strip()
+            if i == 0:
+                meta_hints["page1_raw_lines"] = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+
+            grade, tinfo = _triage_pdf_page(cleaned, p)
+            # For B (degraded) pages, test pdftotext to separate extractor glitch from corrupted layer
+            if grade == "B" and has_pdftotext:
+                try:
+                    pr = subprocess.run(["pdftotext", "-f", str(pno), "-l", str(pno), "-enc", "UTF-8", str(src), "-"], capture_output=True, text=True, check=False, timeout=8)
+                    if pr.returncode == 0:
+                        alt = _safe_dehyphenate(_normalize_ligatures(pr.stdout or "")).strip()
+                        alt_grade, alt_info = _triage_pdf_page(alt, p)
+                        if alt_grade == "A" or (alt_info["alnum_ratio"] > tinfo["alnum_ratio"] + 0.15 and not _looks_garbled_page(alt)):
+                            cleaned = alt
+                            grade, tinfo = alt_grade, alt_info
+                            tinfo["repaired_via"] = "pdftotext"
+                except Exception:
+                    pass
+
+            # For C (image_only) pages, run bounded tesseract OCR
+            if grade == "C":
+                if has_tess and ocr_used < OCR_MAX_PAGES and ocr_elapsed < OCR_TOTAL_BUDGET_S:
+                    ocr_lang = "chi_sim+eng" if ("chi_sim" in tess_langs and any(CJK_RE.search(prev) for prev in raw_pages[-2:])) else "eng"
+                    t0 = time.monotonic()
+                    try:
+                        img_bytes = p.get_pixmap(dpi=OCR_DPI).tobytes("png")
+                        proc = subprocess.run(["tesseract", "stdin", "stdout", "-l", ocr_lang], input=img_bytes, capture_output=True, check=False, timeout=OCR_PAGE_TIMEOUT_S)
+                        ocr_elapsed += time.monotonic() - t0
+                        ocr_used += 1
+                        if proc.returncode == 0:
+                            ocr_txt = _safe_dehyphenate(_normalize_ligatures(proc.stdout.decode("utf-8", errors="replace"))).strip()
+                            if len(ocr_txt) >= 20:
+                                cleaned = ocr_txt
+                                grade, tinfo = _triage_pdf_page(cleaned, p)
+                                tinfo["ocr_derived"] = True
+                                uncertainty.append({"page": pno, "issue": "ocr_derived", "detail": f"Page {pno} recovered via tesseract ({ocr_lang})."})
+                            else:
+                                uncertainty.append({"page": pno, "issue": "low_text_or_scanned_page", "detail": f"Page {pno} remains low-text after OCR."})
+                    except Exception:
+                        ocr_elapsed += time.monotonic() - t0
+                        ocr_used += 1
+                        uncertainty.append({"page": pno, "issue": "ocr_timeout_or_error", "detail": f"OCR timed out/failed on page {pno}."})
+                else:
+                    if ocr_used >= OCR_MAX_PAGES or ocr_elapsed >= OCR_TOTAL_BUDGET_S:
+                        ocr_capped_pages.append(pno)
+                    else:
+                        uncertainty.append({"page": pno, "issue": "low_text_or_scanned_page", "detail": f"Page {pno} is scanned/image-only without OCR backend."})
+            elif grade == "B":
+                uncertainty.append({"page": pno, "issue": "garbled_or_mojibake_text", "detail": f"Page {pno} text layer appears corrupted or mojibake."})
+
+            raw_pages.append(cleaned)
+            page_grades.append({"page": pno, **tinfo})
+
+        if ocr_capped_pages:
+            uncertainty.append({
+                "page": ocr_capped_pages[0],
+                "issue": "unreadable_needs_ocr_budget_capped",
+                "detail": f"OCR budget cap ({OCR_MAX_PAGES} pages / {int(OCR_TOTAL_BUDGET_S)}s) reached; skipped C-pages {ocr_capped_pages}.",
+            })
+
+        grade_counts = {g: sum(1 for pg in page_grades if pg["grade"] == g) for g in ("A", "B", "C", "X")}
+        meta_hints["triage_summary"] = {"counts": grade_counts, "total_pages": len(raw_pages)}
+
+        rep_norms = _detect_running_headers_footers([t.splitlines() for t in raw_pages])
+        pages: list[dict[str, Any]] = []
+        for i, t in enumerate(raw_pages):
+            g_info = page_grades[i]
+            stripped = _strip_page_noise(t, rep_norms, i + 1).strip()
+            pages.append({
+                "page": i + 1,
+                "text": stripped,
+                "source": src.name,
+                "grade": g_info["grade"],
+                "garbled": g_info["grade"] == "B" and _looks_garbled_page(stripped),
+                "ocr_derived": bool(g_info.get("ocr_derived")),
+            })
+        return pages, "fitz", "pdf_page", uncertainty, meta_hints
+    except Exception:
+        pass
+
+    if shutil.which("pdftotext"):
+        proc = subprocess.run(["pdftotext", "-enc", "UTF-8", str(src), "-"], capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            parts = proc.stdout.split("\f")
+            if parts and not parts[-1].strip():
+                parts = parts[:-1]
+            pages = []
+            for i, t in enumerate(parts):
+                cleaned = _safe_dehyphenate(_normalize_ligatures(t)).strip()
+                g, _ = _triage_pdf_page(cleaned)
+                if g == "C":
+                    uncertainty.append({"page": i + 1, "issue": "low_text_or_scanned_page", "detail": "Page has <40 chars."})
+                elif g == "B":
+                    uncertainty.append({"page": i + 1, "issue": "garbled_or_mojibake_text", "detail": "Page text layer appears corrupted."})
+                pages.append({"page": i + 1, "text": cleaned, "source": src.name, "grade": g, "garbled": g == "B" and _looks_garbled_page(cleaned)})
+            if pages:
+                meta_hints["page1_raw_lines"] = [ln.strip() for ln in pages[0]["text"].splitlines() if ln.strip()]
+            return pages, "pdftotext", "pdf_page", uncertainty, meta_hints
+    return [], "none", "pdf_page", [{"page": None, "issue": "missing_backend", "detail": "No PyMuPDF or pdftotext available."}], meta_hints
+
+
+def _looks_like_junk_author_meta(val: str) -> bool:
+    low = val.strip().lower()
+    if len(low) < 2 or len(low) > 260:
+        return True
+    junk = {"cnki", "latex", "pdftex", "microsoft", "adobe", "arxiv", "admin", "user", "unknown", "readerex", "ttkn", "anonymous"}
+    return any(tok in low for tok in junk)
+
+
+def _extract_pubinfo(pages: list[dict[str, Any]], entry: dict[str, Any], meta_hints: dict[str, Any], location_type: str) -> dict[str, Any]:
+    src: Path = entry["path"]
+    manifest_title = str(entry.get("title") or "").strip()
+    manifest_authors = str(entry.get("authors") or "").strip()
+    manifest_doi = str(entry.get("doi") or "").strip()
+    manifest_year = str(entry.get("year") or "").strip()
+    manifest_ver = str(entry.get("version") or "").strip()
+
+    if location_type in ("paragraph_id", "line_range"):
+        ident = f"doi:{manifest_doi}" if manifest_doi else f"source:{entry['source_id']}"
+        raw_head = "\n".join(p.get("text", "") for p in pages[:3])
+        if not manifest_year:
+            ym = YEAR_RE.search(raw_head[:300])
+            manifest_year = ym.group(1) if ym else "unknown"
+        return {
+            "paper_title": manifest_title or src.stem,
+            "authors": manifest_authors or "unknown",
+            "year": manifest_year or "unknown",
+            "version": manifest_ver or "unknown",
+            "identifier": ident,
+            "source_file": src.name,
+            "source_id": entry["source_id"],
+        }
+
+    non_garbled = [p for p in pages if not p.get("garbled") and len(p.get("text", "").strip()) >= 20]
+    if not non_garbled:
+        return {
+            "paper_title": manifest_title or src.stem,
+            "authors": manifest_authors or "unknown",
+            "year": manifest_year or "unknown",
+            "version": manifest_ver or "unknown",
+            "identifier": f"doi:{manifest_doi}" if manifest_doi else f"file:{src.name}",
+            "source_file": src.name,
+            "source_id": entry["source_id"],
+        }
+
+    head_text = non_garbled[0]["text"]
+    raw_lines = meta_hints.get("page1_raw_lines") or [ln.strip() for ln in head_text.splitlines() if ln.strip()]
+    verts = meta_hints.get("vertical_lines") or []
+    pdf_meta = meta_hints.get("pdf_metadata") or {}
+    meta_blob = " \n ".join(verts + raw_lines[:8] + raw_lines[-6:] + list(pdf_meta.values()))
+
+    doi_m = DOI_RE.search(meta_blob)
+    arxiv_m = ARXIV_RE.search(meta_blob)
+    if manifest_doi:
+        identifier = f"doi:{manifest_doi}"
+    elif doi_m:
+        identifier = f"doi:{doi_m.group(1)}"
+    elif arxiv_m:
+        identifier = f"arXiv:{arxiv_m.group(1)}"
+    else:
+        identifier = f"file:{src.name}"
+
+    version = manifest_ver or "unknown"
+    if version == "unknown":
+        if arxiv_m and re.search(r"v\d+$", arxiv_m.group(1), re.I):
+            version = re.search(r"(v\d+)$", arxiv_m.group(1), re.I).group(1).lower()
+        else:
+            vm = re.search(r"\(\s*Version\s*(\d+)\s*\)", "\n".join(raw_lines[:25]), re.I)
+            if vm:
+                version = f"v{vm.group(1)}"
+
+    title = manifest_title
+    title_lines_matched: list[str] = []
+    if not title:
+        cands = meta_hints.get("page1_title_cands") or []
+        if cands and not pages[0].get("garbled"):
+            top_sz = max(c[0] for c in cands)
+            chosen = [c[2] for c in sorted(cands, key=lambda x: x[1]) if c[0] >= top_sz - 0.8]
+            title_lines_matched = chosen
+            joined = ""
+            for part in chosen:
+                p_clean = part.strip()
+                if not joined:
+                    joined = p_clean
+                elif joined.endswith("-"):
+                    left_tok = re.split(r"[^A-Za-z]+", joined[:-1])[-1].lower()
+                    right_tok = re.split(r"[^A-Za-z-]+", p_clean)[0]
+                    if left_tok in COMPOUND_LEFT or "-" in right_tok or right_tok.lower().startswith(COMPOUND_RIGHT_PREFIXES):
+                        joined = f"{joined}{p_clean}"
+                    else:
+                        joined = f"{joined[:-1]}{p_clean}"
+                else:
+                    joined = f"{joined} {p_clean}"
+            title = _fix_inline_broken_hyphens(joined)[:220]
+        if not title:
+            for ln in raw_lines:
+                pln = _plain_text(ln)
+                if len(pln) >= 6 and not re.match(r"^(?:doi:|http|vol\.|no\.|arXiv:|©|【|第\s*\d+\s*卷)", pln, re.I) and not MASTHEAD_RE.match(pln) and not PERMISSION_BOILERPLATE_RE.match(pln):
+                    title = _fix_inline_broken_hyphens(ln)[:220]
+                    title_lines_matched = [ln]
+                    break
+        if not title:
+            title = src.stem
+
+    year = manifest_year or "unknown"
+    if year == "unknown":
+        conf_lines = [ln for ln in raw_lines if re.search(r"(?:NIPS|NeurIPS|ICLR|ICML|ACL|EMNLP|NAACL|CVPR|©|Copyright|Phronesis|Elsevier|Springer|Wiley|\bVol\.|\d{4}\s*年|Dec|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov)", ln, re.I)]
+        for ln in conf_lines:
+            ym = YEAR_RE.search(ln)
+            if ym:
+                year = ym.group(1)
+                break
+        if year == "unknown":
+            for v in verts:
+                if "arxiv" in v.lower():
+                    ym = YEAR_RE.search(v)
+                    if ym:
+                        year = ym.group(1)
+                        break
+        if year == "unknown" and arxiv_m:
+            yy = int(arxiv_m.group(1)[:2])
+            year = f"20{yy:02d}" if yy <= 39 else f"19{yy:02d}"
+
+    authors = manifest_authors or "unknown"
+    if authors == "unknown":
+        meta_auth = pdf_meta.get("author", "")
+        if meta_auth and not _looks_like_junk_author_meta(meta_auth):
+            if ";" in meta_auth or "," in meta_auth or " and " in meta_auth.lower() or len(meta_auth.split()) >= 2:
+                authors = re.sub(r"\s*;\s*", ", ", meta_auth)[:220]
+    if authors == "unknown":
+        title_plain_low = re.sub(r"\s+", " ", _plain_text(title)).lower()
+        title_tokens = set(re.findall(r"[a-z0-9\u4e00-\u9fff]+", title_plain_low))
+        affil_re = re.compile(r"(?:@|university|institute|department|college|corporation|google|microsoft|laboratory|lab\b|research|school|academy|center|centre|学校|学院|大学|研究所|研究院|^\d+\)?[A-Z])", re.I)
+        start_idx = 0
+        for idx, ln in enumerate(raw_lines[:20]):
+            pln = re.sub(r"\s+", " ", _plain_text(ln)).lower().strip()
+            ln_toks = set(re.findall(r"[a-z0-9\u4e00-\u9fff]+", pln))
+            is_title_part = (
+                (len(pln) >= 5 and pln in title_plain_low)
+                or (len(ln_toks) >= 2 and len(ln_toks & title_tokens) / len(ln_toks) >= 0.75)
+                or any(pln == re.sub(r"\s+", " ", _plain_text(t)).lower().strip() for t in title_lines_matched)
+            )
+            if is_title_part:
+                start_idx = idx + 1
+        collected: list[str] = []
+        for ln in raw_lines[start_idx : start_idx + 35]:
+            pln = _plain_text(ln).strip()
+            if not pln:
+                continue
+            if re.match(r"^(?:abstract|introduction|1\.\s|I\.\s|[【［]?\s*摘\s*要|关键词)", pln, re.I):
+                break
+            if MASTHEAD_RE.match(pln) or PERMISSION_BOILERPLATE_RE.match(pln) or re.match(r"^【(?:收稿日期|基金项目|作者简介)", pln):
+                continue
+            if affil_re.search(pln) or re.search(r"[{}@]|https?://|[:：]", pln) or len(pln) > 120:
+                continue
+            cleaned_a = re.sub(r"[\*∗†‡§]+", "", _plain_text(ln)).strip()
+            cleaned_a = re.sub(r"(?:(?<=[a-zA-Z\u4e00-\u9fff]),?\s*[0-9a-z]\)|(?<=[a-zA-Z])\d+(?:,\d+)*)\b", "", cleaned_a).strip(" ,;")
+            if cleaned_a and len(cleaned_a) >= 2 and cleaned_a.lower() not in title_plain_low and cleaned_a not in collected:
+                collected.append(cleaned_a)
+            if len(collected) >= 12:
+                break
+        if collected:
+            authors = ", ".join(collected)[:220]
+
+    return {
+        "paper_title": title,
+        "authors": authors or "unknown",
+        "year": year or "unknown",
+        "version": version or "unknown",
+        "identifier": identifier,
+        "source_file": src.name,
+        "source_id": entry["source_id"],
+    }
+
+
+def _looks_like_heading(line: str, m: re.Match[str], next_line: str = "") -> bool:
+    if len(line) > 90 or URL_OR_BIB_RE.search(line) or AXIS_UNIT_RE.search(line) or "_{" in line or "^{" in line:
+        return False
+    is_zh_heading = bool(m.group(8) or (m.group(10) and re.search(r"[\u4e00-\u9fff]", m.group(10))))
+    if line.endswith((".", ",", ";", "。", "，", "；", "-")) or (line.endswith((":", "：")) and not is_zh_heading):
+        return False
+    if m.group(1):
+        return True
+    if m.group(10):
+        raw_std = m.group(10).strip()
+        if raw_std.lower() in {"method", "methods", "results", "discussion"} and next_line:
+            nxt_words = re.sub(r"[^a-zA-Z0-9]+", " ", next_line).strip().lower().split()
+            if len(next_line) <= 25 and ((nxt_words and nxt_words[0] in TABLE_HEADER_TOKENS) or (len(nxt_words) <= 2 and not next_line.endswith("."))):
+                return False
+        return True
+    if m.group(8):
+        return not ZH_UNIT_PREFIX_RE.match((m.group(9) or "").strip())
+    num_str = (m.group(2) or m.group(4) or m.group(6) or "").strip()
+    body = (m.group(3) or m.group(5) or m.group(7) or "").strip()
+    if m.group(2):
+        parts = [int(x) for x in num_str.split(".")]
+        if parts[0] < 1 or parts[0] > 15 or any(p == 0 or p > 20 for p in parts[1:]):
+            return False
+        if ZH_UNIT_PREFIX_RE.match(body):
+            return False
+        if re.search(r"[\u4e00-\u9fff]", body) and "." not in line.split()[0]:
+            return False
+        if "." not in num_str and (
+            re.match(r"^[A-H]\s+", body)
+            or (len(body.split()) == 1 and not body.isupper() and body.lower() not in STD_SINGLE_WORD_HEADINGS)
+            or re.search(r"\b(?:Length|Tokens|Batch|Size|Layer|Epoch|Rate|Time|Step|Params)\b", body, re.I)
+        ):
+            return False
+    if m.group(6):
+        has_dot = bool(re.match(r"^[A-H](?:\.\d{1,2})?\.\s", line))
+        if not has_dot and len(body.split()) < 2:
+            return False
+        if has_dot and len(body.split()) == 1 and (len(body) < 5 or not body[0].isupper()):
+            return False
+        if re.match(r"^[A-Z]\.\s", body) or re.search(r",\s*\d{2,4}$", body):
+            return False
+    words = body.split()
+    if not words or len(words) > 12 or words[0].rstrip(".,;:") in UNIT_TOKENS:
+        return False
+    if m.group(2) and "." not in num_str and len(words) >= 5:
+        if sum(1 for w in words[1:] if w[:1].islower()) >= len(words) - 1:
+            return False
+    if words[-1].lower().strip(".,;:") in STOP_TAIL_WORDS:
+        return False
+    return True
+
+
+def _merge_prefix_with_next(ln: str, nxt: str) -> str | None:
+    if not nxt or len(nxt) < 3 or len(nxt) > 85 or URL_OR_BIB_RE.search(nxt):
+        return None
+    if nxt.endswith((".", ",", ";", "。", "，", "；", "-")) or not re.match(r"^[A-Z\u4e00-\u9fff]", nxt):
+        return None
+    if PREFIX_NUM_RE.match(ln):
+        parts = [int(x) for x in ln.rstrip(".").split(".")]
+        if 1 <= parts[0] <= 15 and all(1 <= p <= 20 for p in parts[1:]):
+            if re.search(r"[\u4e00-\u9fff]", nxt) and "." not in ln:
+                return None
+            if "." not in ln and re.search(r"\b(?:Length|Tokens|Batch|Size|Layer|Epoch|Rate|Time|Step|Params)\b", nxt, re.I):
+                return None
+            return f"{ln} {nxt}"
+    elif PREFIX_ROMAN_RE.match(ln) or PREFIX_ALPHA_RE.match(ln) or PREFIX_ZH_RE.match(ln):
+        return f"{ln} {nxt}"
+    return None
+
+
+def _is_table_block(text: str) -> bool:
+    if re.match(r"^(?:Table|Tab\.|表)\s*\d+", text.strip(), re.I):
+        return True
+    if "|" in text and text.count("|") >= 4:
+        return True
+    lines = text.splitlines()
+    if len(lines) >= 3:
+        num_lines = sum(1 for ln in lines if len(re.findall(r"\b\d+(?:\.\d+)?%?\b", ln)) >= 3)
+        if num_lines >= 2 and num_lines / len(lines) >= 0.5:
+            return True
+    return False
+
+
+def _segment_pdf_units(pages: list[dict[str, Any]], source_id: str) -> list[dict[str, Any]]:
+    raw_blocks: list[dict[str, Any]] = []
+    cur_sec = "Opening / Abstract"
+    in_non_content = False
+    total_pages = len(pages)
+
+    def _emit(pno: int, sec: str, lines_buf: list[str], is_ref: bool) -> None:
+        if not lines_buf:
+            return
+        # Preserve newlines inside table blocks; join prose lines smoothly
+        joined_nl = "\n".join(lines_buf).strip()
+        is_tbl = _is_table_block(joined_nl)
+        text = joined_nl if is_tbl else re.sub(r"\s+", " ", " ".join(lines_buf)).strip()
+        if not text:
+            return
+        raw_blocks.append({
+            "source_id": source_id,
+            "location_type": "pdf_page",
+            "page": pno,
+            "section": sec,
+            "is_table": is_tbl,
+            "is_reference": is_ref,
+            "figure_table_refs": sorted(set(FIG_TABLE_RE.findall(text))),
+            "text": text,
+        })
+
+    for p in pages:
+        if p.get("garbled"):
+            continue
+        pno = int(p["page"])
+        lines = [ln.strip() for ln in p["text"].splitlines()]
+        para_lines: list[str] = []
+        idx = 0
+        while idx < len(lines):
+            ln = lines[idx]
+            if not ln:
+                _emit(pno, cur_sec, para_lines, in_non_content)
+                para_lines = []
+                idx += 1
+                continue
+            if PERMISSION_BOILERPLATE_RE.match(ln):
+                idx += 1
+                continue
+            nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
+            merged = _merge_prefix_with_next(ln, nxt)
+            if merged:
+                _emit(pno, cur_sec, para_lines, in_non_content)
+                para_lines = []
+                cur_sec = merged
+                in_non_content = bool(NON_CONTENT_SECTION_RE.search(cur_sec))
+                idx += 2
+                continue
+            inline_zh = INLINE_ZH_ABSTRACT_RE.match(ln)
+            if inline_zh:
+                _emit(pno, cur_sec, para_lines, in_non_content)
+                cur_sec = "摘要"
+                in_non_content = False
+                para_lines = [inline_zh.group(1).strip()]
+                idx += 1
+                continue
+            m = SECTION_RE.match(ln)
+            if m and _looks_like_heading(ln, m, nxt):
+                _emit(pno, cur_sec, para_lines, in_non_content)
+                para_lines = []
+                cur_sec = m.group(1).strip() if m.group(1) else ln
+                in_non_content = False if APPENDIX_RESUME_RE.match(cur_sec) else bool(NON_CONTENT_SECTION_RE.search(cur_sec))
+                idx += 1
+                continue
+            if not in_non_content and pno >= max(2, int(total_pages * 0.55)):
+                if PRL_REF_START_RE.match(ln) or AIP_REF_START_RE.match(ln):
+                    _emit(pno, cur_sec, para_lines, in_non_content)
+                    para_lines = []
+                    cur_sec = "References"
+                    in_non_content = True
+            para_lines.append(ln)
+            idx += 1
+        _emit(pno, cur_sec, para_lines, in_non_content)
+
+    # Mark cross-page continuation buffers (300-char bridge) between adjacent PDF pages
+    for i in range(len(raw_blocks) - 1):
+        b1, b2 = raw_blocks[i], raw_blocks[i + 1]
+        if b1["is_reference"] or b2["is_reference"] or b1["is_table"] or b2["is_table"]:
+            continue
+        if b1["page"] + 1 == b2["page"]:
+            t1, t2 = b1["text"], b2["text"]
+            if t1 and t2 and t1[-1] not in ".!?。！？:" and (t2[0].islower() or CJK_RE.match(t2[0])):
+                b1["cross_page_bridge"] = t2[:300]
+                b1["cross_page_pair"] = [b1["page"], b2["page"]]
+    return raw_blocks
+
+
+def _scaffold_contract(case_data: dict[str, Any]) -> dict[str, Any]:
+    res: dict[str, Any] = {}
+    contract = case_data.get("output_contract")
+    if isinstance(contract, dict):
+        for k, v in contract.items():
+            if isinstance(v, dict):
+                res[k] = {}
+            elif isinstance(v, list):
+                res[k] = []
+            elif isinstance(v, bool):
+                res[k] = False
+            elif isinstance(v, (int, float)):
+                res[k] = 0
+            else:
+                res[k] = ""
+    return res
+
+
+def _build_task_brief(case_data: dict[str, Any]) -> dict[str, Any]:
+    extra_payload = {k: v for k, v in case_data.items() if k not in KNOWN_PATH_KEYS}
+    contract = case_data.get("output_contract")
+    contract_desc = {}
+    if isinstance(contract, dict):
+        for k, v in contract.items():
+            contract_desc[k] = type(v).__name__
+    return {
+        "case_id": case_data.get("case_id", ""),
+        "output_contract_keys": contract_desc,
+        "task_payload": extra_payload,
+    }
+
+
+def _render_reading_pack(
+    work_dir: Path,
+    brief: dict[str, Any],
+    sources_meta: list[dict[str, Any]],
+    units: list[dict[str, Any]],
+    ref_pages_by_source: dict[str, list[int]],
+) -> tuple[Path, list[str]]:
+    header_lines = [
+        "# Reading Pack & Task Brief",
+        "",
+        "## Output Contract & Task Brief",
+        f"- `case_id`: `{brief['case_id']}`",
+        f"- `output_contract` fields & expected types: `{json.dumps(brief['output_contract_keys'], ensure_ascii=False)}`",
+    ]
+    if brief["task_payload"]:
+        header_lines.append(f"- Task-specific payload (`questions` / `candidate_claims` / mode hints): `{json.dumps(brief['task_payload'], ensure_ascii=False)[:2500]}`")
+    else:
+        header_lines.append("- Mode hint: Full-paper atomic Nanopublication extraction (`nanopubs` + `pubinfo` + all `output_contract` keys).")
+
+    header_lines += ["", "## Isolated Per-Source Metadata & Text Quality"]
+    for sm in sources_meta:
+        tq = sm.get("triage_summary", {})
+        header_lines.append(
+            f"- **{sm['source_id']}** (`{sm['source_file']}` | `location_type={sm['location_type']}` | "
+            f"`id={sm['identifier']}` | `year={sm['year']}` | `version={sm['version']}`)\n"
+            f"  - Title: {sm['paper_title']}\n"
+            f"  - Authors: {sm['authors']}\n"
+            f"  - Triage/Units: {json.dumps(tq, ensure_ascii=False)} | Filtered Ref pages: {ref_pages_by_source.get(sm['source_id'], [])}"
+        )
+
+    table_units = [u for u in units if u.get("is_table")]
+    if table_units:
+        header_lines += ["", "## Table Blocks Index"]
+        for tu in table_units[:20]:
+            coord = f"p.{tu['page']}" if tu["location_type"] == "pdf_page" else f"para:{tu.get('paragraph_id', '?')}"
+            preview = tu["text"].splitlines()[0][:100]
+            header_lines.append(f"- `{tu['unit_id']}` ({tu['source_id']} | {coord} | {tu['section']}): {preview}")
+
+    active_units = [u for u in units if not u.get("is_reference")]
+    body_lines: list[str] = []
+    for u in active_units:
+        if u["location_type"] == "pdf_page":
+            coord = f"p.{u['page']}"
+        elif u["location_type"] == "paragraph_id":
+            coord = f"para:{u['paragraph_id']}"
+        else:
+            coord = str(u.get("paragraph_id") or u.get("line_range"))
+        tag = f"[{u['unit_id']} | {u['source_id']} | {coord} | {u['section']}{' | TABLE' if u.get('is_table') else ''}]"
+        body_lines.append(f"{tag}\n{u['text']}\n")
+
+    full_body = "\n".join(body_lines)
+    pack_path = work_dir / "reading_pack.md"
+    chunk_files: list[str] = []
+
+    if len(full_body) <= CHUNK_THRESHOLD:
+        pack_path.write_text("\n".join(header_lines) + "\n\n## Content Units\n\n" + full_body, encoding="utf-8")
+    else:
+        chunks_dir = work_dir / "chunks"
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+        cur_chunk: list[str] = []
+        cur_chars = 0
+        chunk_idx = 1
+        chunk_metas: list[str] = []
+        first_uid, last_uid = "", ""
+        secs_in_chunk: list[str] = []
+
+        def _flush() -> None:
+            nonlocal cur_chunk, cur_chars, chunk_idx, first_uid, last_uid, secs_in_chunk
+            if not cur_chunk:
+                return
+            cp = chunks_dir / f"chunk_{chunk_idx:02d}.md"
+            cp.write_text("\n".join(cur_chunk), encoding="utf-8")
+            chunk_files.append(str(cp))
+            uniq_secs = list(dict.fromkeys(secs_in_chunk))[:8]
+            chunk_metas.append(f"- `chunks/chunk_{chunk_idx:02d}.md` ({first_uid}..{last_uid}, ~{cur_chars} chars): sections={uniq_secs}")
+            chunk_idx += 1
+            cur_chunk, cur_chars, first_uid, last_uid, secs_in_chunk = [], 0, "", "", []
+
+        for u, entry_str in zip(active_units, body_lines):
+            if cur_chars + len(entry_str) > CHUNK_CHAR_LIMIT and cur_chunk:
+                _flush()
+            if not first_uid:
+                first_uid = u["unit_id"]
+            last_uid = u["unit_id"]
+            secs_in_chunk.append(u["section"])
+            cur_chunk.append(entry_str)
+            cur_chars += len(entry_str)
+        _flush()
+
+        pack_path.write_text(
+            "\n".join(header_lines)
+            + "\n\n## Reading Chunks (Corpus > 30k chars; read chunks sequentially)\n"
+            + "\n".join(chunk_metas)
+            + "\n",
+            encoding="utf-8",
+        )
+    return pack_path, chunk_files
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    case_data: dict[str, Any] = {}
+    if args.case_json.is_file():
+        case_data = json.loads(args.case_json.read_text(encoding="utf-8"))
+    base_dir = args.case_json.parent if args.case_json else Path(".")
+
+    sources, _ = _discover_sources(case_data, base_dir, args.input)
+    if not sources:
+        res = _scaffold_contract(case_data)
+        res["case_id"] = case_data.get("case_id", res.get("case_id", ""))
+        res["status"] = "failed"
+        res["sources"] = []
+        res.setdefault("nanopubs", [])
+        res["uncertainty"] = [{"page": None, "issue": "missing_source", "detail": "No valid input source file found."}]
+        res["change_records"] = [{"step": "ingest", "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "summary": "No source file found."}]
+        (args.output_dir / "result.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps({"ok": False, "status": "failed", "issue": "missing_source"}, ensure_ascii=False, indent=2))
+        return 1
+
+    all_pages: list[dict[str, Any]] = []
+    all_units: list[dict[str, Any]] = []
+    all_uncertainty: list[dict[str, Any]] = []
+    sources_meta: list[dict[str, Any]] = []
+    source_records: list[dict[str, Any]] = []
+    ref_pages_by_source: dict[str, list[int]] = {}
+    pubinfo_by_source: dict[str, dict[str, Any]] = {}
+    unit_counter = 0
+
+    for entry in sources:
+        sid = entry["source_id"]
+        pages, backend, loc_type, unc, meta_hints = _load_source_pages(entry)
+        for p in pages:
+            p["source"] = entry["path"].name
+            p["source_id"] = sid
+        for u in unc:
+            u_rec = dict(u)
+            u_rec["source"] = entry["path"].name
+            u_rec["source_id"] = sid
+            all_uncertainty.append(u_rec)
+
+        pubinfo = _extract_pubinfo(pages, entry, meta_hints, loc_type)
+        pubinfo_by_source[sid] = pubinfo
+
+        if loc_type == "pdf_page":
+            raw_blocks = _segment_pdf_units(pages, sid)
+        else:
+            raw_blocks = []
+            for p in pages:
+                txt = p.get("text", "")
+                sec = str(p.get("section", "Body"))
+                is_ref = bool(NON_CONTENT_SECTION_RE.search(sec))
+                raw_blocks.append({
+                    "source_id": sid,
+                    "location_type": loc_type,
+                    "page": None,
+                    "paragraph_id": p.get("paragraph_id"),
+                    "line_range": p.get("line_range"),
+                    "section": sec,
+                    "is_table": _is_table_block(txt),
+                    "is_reference": is_ref,
+                    "figure_table_refs": sorted(set(FIG_TABLE_RE.findall(txt))),
+                    "text": txt,
+                })
+
+        ref_pages: set[int] = set()
+        for blk in raw_blocks:
+            unit_counter += 1
+            blk["unit_id"] = f"U{unit_counter:03d}"
+            if blk.get("is_reference") and isinstance(blk.get("page"), int):
+                ref_pages.add(int(blk["page"]))
+            all_units.append(blk)
+
+        ref_pages_by_source[sid] = sorted(ref_pages)
+        all_pages.extend(pages)
+        triage_sum = meta_hints.get("triage_summary") or {"total_units": len(pages), "location_type": loc_type}
+        sources_meta.append({**pubinfo, "location_type": loc_type, "backend": backend, "triage_summary": triage_sum})
+        source_records.append({
+            "source_id": sid,
+            "path": str(entry["path"]),
+            "name": entry["path"].name,
+            "location_type": loc_type,
+            "backend": backend,
+            "pages": len(pages) if loc_type == "pdf_page" else None,
+            "units": sum(1 for u in raw_blocks if not u.get("is_reference")),
+            "paper_title": pubinfo["paper_title"],
+            "identifier": pubinfo["identifier"],
+        })
+
+    corpus_index = {
+        "schema_version": "2.0",
+        "case_id": case_data.get("case_id", ""),
+        "sources": source_records,
+        "pubinfo_by_source": pubinfo_by_source,
+        "paper_meta": {m["source_id"]: m for m in sources_meta},
+        "pages": all_pages,
+        "units": all_units,
+    }
+    index_path = args.work_dir / "corpus_index.json"
+    index_path.write_text(json.dumps(corpus_index, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    brief = _build_task_brief(case_data)
+    pack_path, chunk_files = _render_reading_pack(args.work_dir, brief, sources_meta, all_units, ref_pages_by_source)
+
+    # Determine initial skeleton status: encrypted/completely empty -> partial, otherwise in_progress (NEVER fake completed!)
+    active_count = sum(1 for u in all_units if not u.get("is_reference") and not u.get("garbled"))
+    encrypted_only = any(u.get("issue") == "encrypted_pdf" for u in all_uncertainty) and active_count == 0
+    all_unreadable = active_count == 0
+    init_status = "partial" if (encrypted_only or all_unreadable) else "in_progress"
+
+    res = _scaffold_contract(case_data)
+    res["case_id"] = case_data.get("case_id", res.get("case_id", ""))
+    res["status"] = init_status
+    res["sources"] = source_records
+    res["pubinfo"] = next(iter(pubinfo_by_source.values()))
+    if len(pubinfo_by_source) > 1:
+        res["pubinfo_list"] = list(pubinfo_by_source.values())
+    res.setdefault("nanopubs", [])
+    res["uncertainty"] = all_uncertainty
+    res["change_records"] = [
+        {
+            "step": "ingest",
+            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "summary": (
+                f"Ingested {len(sources)} source(s) into {len(all_units)} indexed units "
+                f"({active_count} content units); wrote skeleton status={init_status!r}."
+            ),
+        }
+    ]
+    (args.output_dir / "result.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(json.dumps({
+        "ok": True,
+        "status": init_status,
+        "sources": len(sources),
+        "active_units": active_count,
+        "index_path": str(index_path),
+        "reading_pack": str(pack_path),
+        "chunks": chunk_files,
+        "uncertainty_count": len(all_uncertainty),
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _score_unit_match(query: str, unit_text: str) -> float:
+    nq = _norm_match(query)
+    nu = _norm_match(unit_text)
+    if not nq or not nu:
+        return 0.0
+    if nq in nu:
+        return 100.0 + min(len(nq), 100) / 100.0
+    q_nums = set(re.findall(r"\d+(?:\.\d+)?%?", nq))
+    u_nums = set(re.findall(r"\d+(?:\.\d+)?%?", nu))
+    q_toks = [t for t in re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", nq)]
+    if not q_toks and not q_nums:
+        return 0.0
+    tok_hits = sum(1 for t in q_toks if t in nu)
+    num_hits = len(q_nums & u_nums)
+    tok_ratio = tok_hits / max(len(q_toks), 1)
+    num_bonus = (2.5 * num_hits / len(q_nums)) if q_nums else 0.0
+    return tok_ratio * 10.0 + num_bonus
+
+
+def cmd_locate(args: argparse.Namespace) -> int:
+    if not args.index.is_file():
+        print(json.dumps({"ok": False, "error": f"Missing corpus index: {args.index}"}))
+        return 1
+    idx_data = json.loads(args.index.read_text(encoding="utf-8"))
+    units: list[dict[str, Any]] = idx_data.get("units", [])
+    if args.source:
+        units = [u for u in units if u.get("source_id") == args.source]
+    if not args.include_refs:
+        units = [u for u in units if not u.get("is_reference")]
+
+    queries: list[str] = []
+    if args.query:
+        queries.append(args.query)
+    if args.queries_file and args.queries_file.is_file():
+        raw_qf = args.queries_file.read_text(encoding="utf-8").strip()
+        if raw_qf.startswith("["):
+            parsed = json.loads(raw_qf)
+            queries.extend(str(x) for x in parsed if str(x).strip())
+        else:
+            queries.extend(ln.strip() for ln in raw_qf.splitlines() if ln.strip())
+
+    if not queries:
+        print(json.dumps({"ok": False, "error": "Provide --query or --queries-file"}))
+        return 1
+
+    results = []
+    for q in queries:
+        scored = []
+        for u in units:
+            sc = _score_unit_match(q, u.get("text", ""))
+            if sc > 1.0:
+                scored.append((sc, u))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        hits = []
+        for sc, u in scored[: max(1, args.top)]:
+            hits.append({
+                "unit_id": u["unit_id"],
+                "source_id": u["source_id"],
+                "location_type": u["location_type"],
+                "page": u.get("page"),
+                "paragraph_id": u.get("paragraph_id"),
+                "line_range": u.get("line_range"),
+                "section": u.get("section"),
+                "figure_table_refs": u.get("figure_table_refs", []),
+                "score": round(sc, 3),
+                "exact_text": u["text"],
+            })
+        results.append({"query": q, "hits": hits})
+
+    out_obj = results[0] if len(results) == 1 and args.query and not args.queries_file else {"queries": results}
+    print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _align_quote_in_text(hint: str, full_text: str) -> str:
+    """Resolve minor punctuation/whitespace/ligature drift in hint to an exact verbatim substring of full_text."""
+    if not hint or not hint.strip():
+        return full_text
+    if hint in full_text:
+        return hint
+    # Try normalized sentence/clause window match inside full_text
+    nh = _norm_match(hint)
+    if nh in _norm_match(full_text):
+        # Find best sentence or direct span preserving original characters
+        sents = re.split(r"(?<=[.!?。！？])\s+", full_text)
+        for s in sents:
+            if nh in _norm_match(s):
+                return s.strip()
+        # Window over two adjacent sentences
+        for i in range(len(sents) - 1):
+            pair = f"{sents[i]} {sents[i + 1]}".strip()
+            if nh in _norm_match(pair):
+                return pair
+        return full_text if len(full_text) <= 600 else hint
+    return hint
+
+
+def _safe_trig_id(raw_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(raw_id or "NP_000"))
+    return cleaned if cleaned and cleaned[0].isalnum() else f"np_{cleaned}"
+
+
+def _write_exports(nanopubs: list[dict[str, Any]], output_dir: Path, onto: dict[str, dict[str, Any]]) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    jsonld = {
+        "@context": {
+            "np": "http://www.nanopub.org/nschema#",
+            "prov": "http://www.w3.org/ns/prov#",
+            "dce": "http://purl.org/dc/elements/1.1/",
+            "pav": "http://purl.org/pav/",
+            "ex": "urn:nanopub:",
+            "subject": "ex:subject",
+            "predicate": "ex:predicate",
+            "canonical_relation": "ex:canonical_relation",
+            "relation_uri": "ex:relation_uri",
+            "object": "ex:object",
+            "conditions": "ex:conditions",
+            "scope": "ex:scope",
+            "polarity": "ex:polarity",
+            "unit_id": "ex:unit_id",
+            "source_id": "ex:source_id",
+            "location_type": "ex:location_type",
+            "evidence_quote": "prov:value",
+            "page": "ex:page",
+            "paragraph_id": "ex:paragraph_id",
+            "line_range": "ex:line_range",
+            "section": "ex:section",
+            "figure_table_refs": "ex:figure_table_refs",
+            "evidence_level": "ex:evidence_level",
+            "confidence": "ex:confidence",
+            "confidence_basis": "ex:confidence_basis",
+            "owner": "ex:owner",
+            "reported_by": "ex:reported_by",
+            "transmission": "ex:transmission",
+            "paper_title": "dce:title",
+            "authors": "dce:creator",
+            "year": "dce:date",
+            "version": "pav:version",
+            "identifier": "dce:identifier",
+            "source_file": "ex:source_file",
+        },
+        "@graph": nanopubs,
+    }
+    (output_dir / "nanopubs.jsonld").write_text(json.dumps(jsonld, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    trig_lines = [
+        "@prefix np: <http://www.nanopub.org/nschema#> .",
+        "@prefix prov: <http://www.w3.org/ns/prov#> .",
+        "@prefix dce: <http://purl.org/dc/elements/1.1/> .",
+        "@prefix pav: <http://purl.org/pav/> .",
+        "@prefix ex: <urn:nanopub:> .",
+        "",
+    ]
+    md_rows = [
+        "# Nanopublications Report",
+        "",
+        "| ID | Subject | Canonical Relation | Object | Conditions | Polarity | Attribution (owner / transmission) | Level | Location |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for u in nanopubs:
+        uid = _safe_trig_id(u.get("id", "NP_000"))
+        a = u.get("assertion", {})
+        p = u.get("provenance", {})
+        pub = u.get("pubinfo", {})
+        crel = str(a.get("canonical_relation", ""))
+        rel_uri = str(a.get("relation_uri") or onto.get(crel, {}).get("uri") or "")
+        if not rel_uri and crel.startswith("domain:"):
+            rel_uri = f"urn:nanopub:domain:{re.sub(r'[^A-Za-z0-9_-]', '_', crel.split(':', 1)[1])}"
+        rel_uri_triple = f"ex:canonical_relation_uri <{rel_uri}> ; " if rel_uri else ""
+
+        loc_type = str(p.get("location_type") or ("paragraph_id" if p.get("paragraph_id") else "pdf_page"))
+        if loc_type == "paragraph_id":
+            loc_triple = f"ex:paragraph_id {json.dumps(str(p.get('paragraph_id', 'unknown')), ensure_ascii=False)} ; "
+            loc_str = f"{p.get('source_id', 'S1')}:{p.get('paragraph_id', '?')}"
+        elif loc_type == "line_range":
+            loc_triple = f"ex:line_range {json.dumps(str(p.get('line_range', p.get('paragraph_id', '?'))), ensure_ascii=False)} ; "
+            loc_str = f"{p.get('source_id', 'S1')}:{p.get('paragraph_id', p.get('line_range', '?'))}"
+        else:
+            pg = p.get("page")
+            if isinstance(pg, list):
+                loc_triple = f"ex:page_range {json.dumps(','.join(str(x) for x in pg), ensure_ascii=False)} ; "
+                loc_str = f"{p.get('source_id', 'S1')}:pp.{pg[0]}-{pg[-1]}"
+            else:
+                loc_triple = f"ex:page {int(pg or 0)} ; "
+                loc_str = f"{p.get('source_id', 'S1')}:p.{int(pg or 0)}"
+
+        trig_lines.append(
+            f"ex:{uid}_head {{ ex:{uid} a np:Nanopublication ; "
+            f"np:hasAssertion ex:{uid}_assertion ; "
+            f"np:hasProvenance ex:{uid}_prov ; "
+            f"np:hasPublicationInfo ex:{uid}_pubinfo . }}"
+        )
+        trig_lines.append(
+            f"ex:{uid}_assertion {{ ex:{uid}_stmt ex:subject {json.dumps(str(a.get('subject', '')), ensure_ascii=False)} ; "
+            f"ex:predicate {json.dumps(str(a.get('predicate', '')), ensure_ascii=False)} ; "
+            f"ex:canonical_relation {json.dumps(crel, ensure_ascii=False)} ; "
+            f"{rel_uri_triple}"
+            f"ex:object {json.dumps(str(a.get('object', '')), ensure_ascii=False)} ; "
+            f"ex:conditions {json.dumps(str(a.get('conditions', 'none_explicit')), ensure_ascii=False)} ; "
+            f"ex:scope {json.dumps(str(a.get('scope', 'reported_in_source_unit')), ensure_ascii=False)} ; "
+            f"ex:polarity {json.dumps(str(a.get('polarity', 'positive')), ensure_ascii=False)} . }}"
+        )
+        trig_lines.append(
+            f"ex:{uid}_prov {{ ex:{uid}_assertion prov:value {json.dumps(str(p.get('evidence_quote', '')), ensure_ascii=False)} ; "
+            f"ex:source_id {json.dumps(str(p.get('source_id', 'S1')), ensure_ascii=False)} ; "
+            f"{loc_triple}"
+            f"ex:section {json.dumps(str(p.get('section', 'unknown')), ensure_ascii=False)} ; "
+            f"ex:evidence_level {json.dumps(str(p.get('evidence_level', 'E1_direct_explicit')), ensure_ascii=False)} ; "
+            f"ex:confidence_basis {json.dumps(str(p.get('confidence_basis', '')), ensure_ascii=False)} ; "
+            f"ex:owner {json.dumps(str(p.get('owner', 'paper_authors')), ensure_ascii=False)} ; "
+            f"ex:reported_by {json.dumps(str(p.get('reported_by', 'paper_authors')), ensure_ascii=False)} ; "
+            f"ex:transmission {json.dumps(str(p.get('transmission', 'direct')), ensure_ascii=False)} . }}"
+        )
+        trig_lines.append(
+            f"ex:{uid}_pubinfo {{ ex:{uid} dce:title {json.dumps(str(pub.get('paper_title', 'unknown')), ensure_ascii=False)} ; "
+            f"dce:creator {json.dumps(str(pub.get('authors', 'unknown')), ensure_ascii=False)} ; "
+            f"dce:identifier {json.dumps(str(pub.get('identifier', 'unknown')), ensure_ascii=False)} ; "
+            f"dce:date {json.dumps(str(pub.get('year', 'unknown')), ensure_ascii=False)} ; "
+            f"pav:version {json.dumps(str(pub.get('version', 'unknown')), ensure_ascii=False)} . }}"
+        )
+
+        esc = lambda x: str(x).replace("|", "\\|").replace("\n", " ")[:90]
+        md_rows.append(
+            f"| {u.get('id', uid)} | {esc(a.get('subject', ''))} | `{crel}` | {esc(a.get('object', ''))} | "
+            f"{esc(a.get('conditions', ''))} | {a.get('polarity', '')} | "
+            f"{esc(p.get('owner', ''))} (`{p.get('transmission', '')}`) | `{p.get('evidence_level', '')}` | {loc_str} |"
+        )
+
+    (output_dir / "nanopubs.trig").write_text("\n".join(trig_lines) + "\n", encoding="utf-8")
+    (output_dir / "nanopubs_report.md").write_text("\n".join(md_rows) + "\n", encoding="utf-8")
+
+
+def _hydrate_nanopub(
+    raw: dict[str, Any],
+    idx: int,
+    unit_map: dict[str, dict[str, Any]],
+    pubinfo_by_source: dict[str, dict[str, Any]],
+    onto: dict[str, dict[str, Any]],
+    v2c: dict[str, str],
+) -> dict[str, Any]:
+    np_id = str(raw.get("id") or f"NP_{idx:03d}").strip()
+    a_in = raw.get("assertion") if isinstance(raw.get("assertion"), dict) else raw
+    p_in = raw.get("provenance") if isinstance(raw.get("provenance"), dict) else raw
+
+    # Resolve unit reference(s)
+    unit_ids: list[str] = []
+    if isinstance(raw.get("unit_ids"), list):
+        unit_ids = [str(x).strip() for x in raw["unit_ids"] if str(x).strip()]
+    elif isinstance(p_in.get("unit_ids"), list):
+        unit_ids = [str(x).strip() for x in p_in["unit_ids"] if str(x).strip()]
+    elif raw.get("unit_id") or p_in.get("unit_id"):
+        unit_ids = [str(raw.get("unit_id") or p_in.get("unit_id")).strip()]
+
+    matched_units = [unit_map[uid] for uid in unit_ids if uid in unit_map]
+    primary_u = matched_units[0] if matched_units else None
+
+    subj = str(a_in.get("subject", "")).strip()
+    pred = str(a_in.get("predicate", "")).strip()
+    crel = str(a_in.get("canonical_relation", "")).strip()
+    if not crel and pred:
+        crel = v2c.get(pred.lower().strip(), "")
+    obj = str(a_in.get("object", "")).strip()
+    cond = str(a_in.get("conditions", "") or "none_explicit").strip()
+    scope = str(a_in.get("scope", "") or "reported_in_source_unit").strip()
+    pol = str(a_in.get("polarity", "") or "positive").strip().lower()
+
+    onto_entry = onto.get(crel, {})
+    rel_uri = onto_entry.get("uri")
+    if not rel_uri and crel.startswith("domain:"):
+        rel_uri = f"urn:nanopub:domain:{re.sub(r'[^A-Za-z0-9_-]', '_', crel.split(':', 1)[1])}"
+
+    assertion: dict[str, Any] = {
+        "subject": subj,
+        "predicate": pred or crel,
+        "canonical_relation": crel,
+        "relation_uri": rel_uri or "",
+        "opposite_relation": onto_entry.get("opposite"),
+        "object": obj,
+        "conditions": cond,
+        "scope": scope,
+        "polarity": pol,
+    }
+
+    hint = str(raw.get("quote_hint") or p_in.get("quote_hint") or p_in.get("evidence_quote") or raw.get("evidence_quote") or "").strip()
+    if primary_u is not None:
+        combined_text = " ".join(u["text"] for u in matched_units)
+        if not hint and primary_u.get("cross_page_bridge"):
+            combined_full = combined_text
+        else:
+            combined_full = (combined_text + " " + str(primary_u.get("cross_page_bridge", ""))).strip()
+        quote = _align_quote_in_text(hint, combined_full) if hint else combined_text
+        sid = primary_u["source_id"]
+        loc_type = primary_u["location_type"]
+        sec = str(p_in.get("section") or primary_u.get("section") or "Body")
+        ft_refs = list(dict.fromkeys(list(p_in.get("figure_table_refs") or []) + [r for u in matched_units for r in u.get("figure_table_refs", [])] + FIG_TABLE_RE.findall(quote)))
+        pub = dict(pubinfo_by_source.get(sid, {}))
+    else:
+        quote = hint
+        sid = str(p_in.get("source_id") or "S1")
+        loc_type = str(p_in.get("location_type") or ("paragraph_id" if p_in.get("paragraph_id") else "pdf_page"))
+        sec = str(p_in.get("section") or "Body")
+        ft_refs = list(dict.fromkeys(list(p_in.get("figure_table_refs") or []) + FIG_TABLE_RE.findall(quote)))
+        pub = dict(raw.get("pubinfo") or pubinfo_by_source.get(sid) or (next(iter(pubinfo_by_source.values()), {})))
+
+    trans = str(p_in.get("transmission") or "direct").strip().lower()
+    owner = str(p_in.get("owner") or ("paper_authors" if trans == "direct" else "")).strip()
+    rep_by = str(p_in.get("reported_by") or "paper_authors").strip()
+    ev_level = str(p_in.get("evidence_level") or ("E3_secondary_reported" if trans == "secondary" else ("E2_table_or_derived" if (primary_u and primary_u.get("is_table")) else "E1_direct_explicit"))).strip()
+    default_conf = {"E1_direct_explicit": 0.92, "E2_table_or_derived": 0.86, "E3_secondary_reported": 0.78, "E4_speculative": 0.45}.get(ev_level, 0.85)
+    conf_val = p_in.get("confidence", default_conf)
+    conf_basis = str(p_in.get("confidence_basis") or ("Reported secondary literature claim grounded verbatim." if trans == "secondary" else "Explicit empirical claim grounded verbatim in source unit.")).strip()
+
+    prov: dict[str, Any] = {
+        "unit_id": unit_ids[0] if len(unit_ids) == 1 else (unit_ids if unit_ids else None),
+        "source_id": sid,
+        "location_type": loc_type,
+        "section": sec,
+        "figure_table_refs": ft_refs,
+        "evidence_quote": quote,
+        "owner": owner,
+        "reported_by": rep_by,
+        "transmission": trans,
+        "evidence_level": ev_level,
+        "confidence": conf_val,
+        "confidence_basis": conf_basis,
+    }
+    if loc_type == "pdf_page":
+        if matched_units:
+            pages_u = sorted({int(u["page"]) for u in matched_units if isinstance(u.get("page"), int)})
+            prov["page"] = pages_u[0] if len(pages_u) == 1 else (pages_u if pages_u else p_in.get("page"))
+            if isinstance(prov.get("page"), int) and primary_u and primary_u.get("cross_page_bridge") and hint and hint not in primary_u["text"]:
+                prov["page"] = primary_u.get("cross_page_pair", prov["page"])
+        else:
+            prov["page"] = p_in.get("page")
+    elif loc_type == "paragraph_id":
+        prov["paragraph_id"] = primary_u.get("paragraph_id") if primary_u else p_in.get("paragraph_id")
+    else:
+        prov["line_range"] = primary_u.get("line_range") if primary_u else p_in.get("line_range")
+        prov["paragraph_id"] = primary_u.get("paragraph_id") if primary_u else p_in.get("paragraph_id")
+
+    digest = hashlib.sha256(f"{np_id}|{subj}|{crel}|{obj}|{quote}".encode("utf-8")).hexdigest()[:10]
+    return {
+        "@id": f"urn:nanopub:{np_id}_{digest}",
+        "id": np_id,
+        "assertion": assertion,
+        "provenance": prov,
+        "pubinfo": pub,
+    }
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    onto, v2c = _load_relation_vocabulary()
+    case_data: dict[str, Any] = json.loads(args.case_json.read_text(encoding="utf-8")) if args.case_json and args.case_json.is_file() else {}
+    idx_data: dict[str, Any] = json.loads(args.index.read_text(encoding="utf-8")) if args.index and args.index.is_file() else {}
+    unit_map = {u["unit_id"]: u for u in idx_data.get("units", []) if "unit_id" in u}
+    pubinfo_by_source = idx_data.get("pubinfo_by_source", {})
+
+    raw_src = args.draft if args.draft is not None else args.result
+    if raw_src is None or not raw_src.is_file():
+        print(json.dumps({"ok": False, "error": f"Missing draft/result JSON: {raw_src}"}))
+        return 1
+    payload = json.loads(raw_src.read_text(encoding="utf-8"))
+    out_dir = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Preserve existing result.json fields when exporting/re-syncing
+    existing_res_path = out_dir / "result.json"
+    base_res = json.loads(existing_res_path.read_text(encoding="utf-8")) if existing_res_path.is_file() else _scaffold_contract(case_data)
+
+    if isinstance(payload, list):
+        draft_nps = payload
+        draft_meta: dict[str, Any] = {}
+    else:
+        draft_nps = payload.get("nanopubs", [])
+        draft_meta = payload
+
+    # Check unresolved unit_ids when index is provided
+    missing_units: list[str] = []
+    for i, item in enumerate(draft_nps, start=1):
+        uids = item.get("unit_ids") or ([item["unit_id"]] if item.get("unit_id") else [])
+        for uid in uids:
+            if unit_map and uid not in unit_map:
+                missing_units.append(f"{item.get('id', f'NP_{i:03d}')}:{uid}")
+    if missing_units:
+        print(json.dumps({"ok": False, "error": f"Unknown unit_id reference(s): {missing_units}"}))
+        return 1
+
+    hydrated = [_hydrate_nanopub(item, idx, unit_map, pubinfo_by_source, onto, v2c) for idx, item in enumerate(draft_nps, start=1)]
+
+    # Scan candidate opposite-relation conflicts for audit convenience
+    pair_seen: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+    cand_conflicts: list[dict[str, Any]] = []
+    for u in hydrated:
+        a = u["assertion"]
+        crel = a["canonical_relation"]
+        opp = onto.get(crel, {}).get("opposite")
+        pkey = (_norm_match(a["subject"]), _norm_match(a["object"])[:50])
+        if opp:
+            for prev_id, prev_rel, prev_cond in pair_seen.get(pkey, []):
+                if prev_rel == opp:
+                    cand_conflicts.append({
+                        "pair": [prev_id, u["id"]],
+                        "relations": [prev_rel, crel],
+                        "conditions": [prev_cond, a["conditions"]],
+                    })
+        pair_seen.setdefault(pkey, []).append((u["id"], crel, a["conditions"]))
+
+    _write_exports(hydrated, out_dir, onto)
+
+    merged = dict(base_res)
+    contract = case_data.get("output_contract")
+    if isinstance(contract, dict):
+        for k, v in _scaffold_contract(case_data).items():
+            merged.setdefault(k, v)
+    # Apply explicit overrides or top-level contract answers from draft
+    for k, v in draft_meta.items():
+        if k in ("nanopubs", "output_contract_answers", "unit_map"):
+            continue
+        merged[k] = v
+    if isinstance(draft_meta.get("output_contract_answers"), dict):
+        for k, v in draft_meta["output_contract_answers"].items():
+            merged[k] = v
+
+    merged["case_id"] = case_data.get("case_id") or merged.get("case_id") or ""
+    if args.status:
+        merged["status"] = args.status
+    elif not merged.get("status") or merged.get("status") == "in_progress":
+        merged["status"] = "completed"
+    merged["nanopubs"] = hydrated
+    merged["jsonld_path"] = "nanopubs.jsonld"
+    merged["trig_path"] = "nanopubs.trig"
+    merged["report_path"] = "nanopubs_report.md"
+    if cand_conflicts:
+        merged["candidate_conflicts"] = cand_conflicts
+    if idx_data.get("sources") and not merged.get("sources"):
+        merged["sources"] = idx_data["sources"]
+    if pubinfo_by_source and not merged.get("pubinfo"):
+        merged["pubinfo"] = next(iter(pubinfo_by_source.values()))
+    merged.setdefault("uncertainty", [])
+    merged.setdefault("change_records", []).append({
+        "step": "export",
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "summary": f"Hydrated & exported {len(hydrated)} nanopubs (status={merged['status']}); synced JSON-LD, TriG, and report.",
+    })
+    (out_dir / "result.json").write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(json.dumps({
+        "ok": True,
+        "status": merged["status"],
+        "nanopubs_exported": len(hydrated),
+        "candidate_conflicts": len(cand_conflicts),
+        "result_path": str(out_dir / "result.json"),
+        "jsonld_path": str(out_dir / "nanopubs.jsonld"),
+        "trig_path": str(out_dir / "nanopubs.trig"),
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Nanopublication substrate & compiler CLI (ingest, locate, export).")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_ing = sub.add_parser("ingest", help="Ingest PDF/JATS/Markdown inputs into unit-indexed corpus & skeleton result.")
+    p_ing.add_argument("--case-json", type=Path, default=Path("/input/case.json"))
+    p_ing.add_argument("--input", type=Path, default=None)
+    p_ing.add_argument("--work-dir", type=Path, default=Path("/app/work"))
+    p_ing.add_argument("--output-dir", type=Path, default=Path("/app/output"))
+    p_ing.set_defaults(func=cmd_ingest)
+
+    p_loc = sub.add_parser("locate", help="Deterministically locate verbatim units matching query/queries.")
+    p_loc.add_argument("--index", type=Path, default=Path("/app/work/corpus_index.json"))
+    p_loc.add_argument("--query", type=str, default=None)
+    p_loc.add_argument("--queries-file", type=Path, default=None)
+    p_loc.add_argument("--source", type=str, default=None)
+    p_loc.add_argument("--top", type=int, default=5)
+    p_loc.add_argument("--include-refs", action="store_true")
+    p_loc.set_defaults(func=cmd_locate)
+
+    p_exp = sub.add_parser("export", help="Hydrate compact draft or re-sync result.json to JSON-LD, TriG, and report.")
+    p_exp.add_argument("--draft", type=Path, default=None, help="Compact LLM draft JSON with unit_id references.")
+    p_exp.add_argument("--result", type=Path, default=None, help="Existing result.json to normalize & re-sync.")
+    p_exp.add_argument("--index", type=Path, default=Path("/app/work/corpus_index.json"))
+    p_exp.add_argument("--case-json", type=Path, default=Path("/input/case.json"))
+    p_exp.add_argument("--output-dir", type=Path, default=Path("/app/output"))
+    p_exp.add_argument("--status", type=str, default=None, choices=["partial", "completed"])
+    p_exp.set_defaults(func=cmd_export)
+
+    args = parser.parse_args()
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

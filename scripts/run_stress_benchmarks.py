@@ -339,133 +339,316 @@ def stress_r10() -> list[dict[str, Any]]:
 
 
 def stress_r14() -> list[dict[str, Any]]:
+    import time
+
     sk = SKILLS / "reading-14-nanopublication" / "scripts"
-    out_cases = []
-    for tag, pdf in [("r14_quant_phys", BM / "arxiv_2611_34916" / "paper.pdf"), ("r14_bio_rna", BM / "arxiv_2611_33812" / "paper.pdf")]:
+    tool = sk / "nanopub_tool.py"
+    ver = sk / "verify_nanopub.py"
+    out_cases: list[dict[str, Any]] = []
+
+    # 1. Multi-discipline PDFs + Torture PDFs (ingest speed, A/B/C/X triage, negative gate)
+    for tag, pdf, max_s, exp_status, exp_issue in [
+        ("r14_quant_phys", BM / "arxiv_2611_34916" / "paper.pdf", 15.0, "in_progress", None),
+        ("r14_bio_rna", BM / "arxiv_2611_33812" / "paper.pdf", 15.0, "in_progress", None),
+        ("r14_mat_bi2te3", BM / "arxiv_2611_34847" / "paper.pdf", 15.0, "in_progress", None),
+        ("r14_zh_twocol", BM / "local_zh_twocol.pdf", 15.0, "in_progress", None),
+        ("r14_ocr_2up", BM / "local_ocr_2up.pdf", 15.0, "in_progress", None),
+        ("r14_torture_encrypted", BM / "torture" / "encrypted_locked.pdf", 15.0, "partial", "encrypted_pdf"),
+        ("r14_torture_garbled", BM / "torture" / "garbled_mojibake.pdf", 15.0, "partial", "garbled_or_mojibake_text"),
+        ("r14_torture_image", BM / "torture" / "true_image_only_scan.pdf", 60.0, None, "low_text_or_scanned_page"),
+    ]:
         inp, wrk, out = prep(tag)
         wjson(inp / "case.json", {"case_id": tag, "pdf_path": str(pdf)})
-        rc1, _ = run_py(sk / "build_nanopub.py", ["--case-json", str(inp / "case.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
-        rc2, _ = run_py(sk / "verify_nanopub.py", ["--case-json", str(inp / "case.json"), "--pages-json", str(wrk / "source_pages.json"), "--jsonld", str(out / "nanopubs.jsonld"), "--result", str(out / "result.json")])
-        trig_ok = (out / "nanopubs.trig").is_file() and (out / "nanopubs.trig").stat().st_size > 50
-        res = json.loads((out / "result.json").read_text(encoding="utf-8"))
-        nps = res.get("nanopubs", [])
-        no_weak_subj = not any(str(u.get("assertion", {}).get("subject", "")).strip().lower() in {"we", "our", "it", "they", "this", "these"} for u in nps)
-        out_cases.append({"case": tag, "ok": rc1 == 0 and rc2 == 0 and trig_ok and len(nps) >= 5 and no_weak_subj, "detail": {"nanopubs": len(nps), "trig": trig_ok, "no_weak_subj": no_weak_subj}})
+        t0 = time.monotonic()
+        rc_ing, msg_ing = run_py(tool, ["ingest", "--case-json", str(inp / "case.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
+        dt = time.monotonic() - t0
+        res = json.loads((out / "result.json").read_text(encoding="utf-8")) if (out / "result.json").is_file() else {}
+        rc_neg, _ = run_py(ver, ["--case-json", str(inp / "case.json"), "--index", str(wrk / "corpus_index.json"), "--result", str(out / "result.json"), "--strict"])
+        issues = {u.get("issue") for u in res.get("uncertainty", [])}
+        status_ok = (res.get("status") == ("in_progress" if "ocr_derived" in issues else "partial")) if exp_status is None else (res.get("status") == exp_status)
+        ok = (
+            rc_ing == 0
+            and dt <= max_s
+            and "Traceback" not in msg_ing
+            and status_ok
+            and (rc_neg != 0 if res.get("status") == "in_progress" else True)
+            and (exp_issue is None or exp_issue in issues or "ocr_derived" in issues)
+        )
+        out_cases.append({"case": tag, "ok": ok, "detail": {"sec": round(dt, 2), "status": res.get("status"), "neg_blocked": rc_neg != 0, "issues": sorted(issues)}})
 
-    # Contrast split + condition extraction + secondary attribution
-    inp, wrk, out = prep("r14_contrast_cond")
-    (inp / "sample.txt").write_text("Under 300 K and pH 7.4, Compound A inhibits Enzyme B by 64%, whereas Smith et al. (2019) showed that Analog C does not inhibit Enzyme B.\n", encoding="utf-8")
-    wjson(inp / "case.json", {"case_id": "r14_cc", "text_path": "sample.txt"})
-    rc1, _ = run_py(sk / "build_nanopub.py", ["--case-json", str(inp / "case.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
-    rc2, _ = run_py(sk / "verify_nanopub.py", ["--case-json", str(inp / "case.json"), "--pages-json", str(wrk / "source_pages.json"), "--jsonld", str(out / "nanopubs.jsonld"), "--result", str(out / "result.json")])
-    nps = json.loads((out / "result.json").read_text(encoding="utf-8")).get("nanopubs", [])
-    has_cond = any("300 K" in n["assertion"]["conditions"] for n in nps)
-    has_sec = any(n["provenance"]["transmission"] == "secondary" for n in nps)
-    has_canon = all(bool(n["assertion"].get("canonical_relation")) and bool(n["provenance"].get("confidence_basis")) for n in nps)
-    out_cases.append({"case": "r14_contrast_condition_split", "ok": rc1 == 0 and rc2 == 0 and len(nps) >= 2 and has_cond and has_sec and has_canon, "detail": {"count": len(nps), "has_cond": has_cond, "has_sec": has_sec, "has_canon": has_canon}})
+    # 2. End-to-end Mock-LLM contrast split + JATS paragraph_id + Mode B custom contract
+    inp, wrk, out = prep("r14_e2e_contrast_jats")
+    (inp / "manifest.json").write_text(json.dumps({
+        "papers": [{"source_id": "S_chem", "doi": "10.1000/chem1", "title": "Kinetic Assay", "authors": "A. Chemist", "file": "chem.json"}]
+    }), encoding="utf-8")
+    (inp / "chem.json").write_text(json.dumps({
+        "paragraphs": [{"paragraph_id": "sec3_p2", "section": "3.2 Kinetic Assays", "text": "Under 300 K and pH 7.4, Compound A inhibits Enzyme B by 64%, whereas Smith et al. (2019) showed that Analog C does not inhibit Enzyme B."}]
+    }), encoding="utf-8")
+    wjson(inp / "case.json", {"case_id": "r14_cc", "manifest_path": "manifest.json", "output_contract": {"case_id": "", "nanopubs": [], "pubinfo": {}, "conflicts": [], "summary": "", "status": "", "sources": [], "uncertainty": [], "change_records": []}})
+    rc1, _ = run_py(tool, ["ingest", "--case-json", str(inp / "case.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
+    wjson(wrk / "draft_nanopubs.json", {
+        "case_id": "r14_cc",
+        "nanopubs": [
+            {"id": "NP_001", "unit_id": "U001", "quote_hint": "Under 300 K and pH 7.4, Compound A inhibits Enzyme B by 64%", "assertion": {"subject": "Compound A", "predicate": "inhibits", "canonical_relation": "inhibits", "object": "Enzyme B activity by 64%", "conditions": "300 K, pH 7.4", "polarity": "positive"}, "owner": "paper_authors", "reported_by": "paper_authors", "transmission": "direct", "evidence_level": "E1_direct_explicit"},
+            {"id": "NP_002", "unit_id": "U001", "quote_hint": "Smith et al. (2019) showed that Analog C does not inhibit Enzyme B.", "assertion": {"subject": "Analog C", "predicate": "inhibit", "canonical_relation": "inhibits", "object": "Enzyme B activity", "conditions": "300 K, pH 7.4", "polarity": "negative"}, "owner": "Smith et al. (2019)", "reported_by": "paper_authors", "transmission": "secondary", "evidence_level": "E3_secondary_reported"},
+        ],
+        "output_contract_answers": {"conflicts": [], "summary": "Split direct inhibition from secondary null result under 300 K, pH 7.4."},
+    })
+    rc2, _ = run_py(tool, ["export", "--draft", str(wrk / "draft_nanopubs.json"), "--index", str(wrk / "corpus_index.json"), "--case-json", str(inp / "case.json"), "--output-dir", str(out), "--status", "completed"])
+    rc3, _ = run_py(ver, ["--case-json", str(inp / "case.json"), "--index", str(wrk / "corpus_index.json"), "--jsonld", str(out / "nanopubs.jsonld"), "--trig", str(out / "nanopubs.trig"), "--result", str(out / "result.json"), "--strict"])
+    res_cc = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    no_fake_pg = all("page" not in n.get("provenance", {}) and n.get("provenance", {}).get("paragraph_id") == "sec3_p2" for n in res_cc.get("nanopubs", []))
+    out_cases.append({"case": "r14_jats_contrast_empty_conflicts_ok", "ok": rc1 == 0 and rc2 == 0 and rc3 == 0 and no_fake_pg and len(res_cc.get("nanopubs", [])) == 2, "detail": {"rc": [rc1, rc2, rc3], "no_fake_page": no_fake_pg}})
 
-    # Adversarial polarity contradiction (positive assertion vs negative quote)
-    inp_p, wrk_p, out_p = prep("r14_adv_polarity")
-    wjson(inp_p / "case.json", {"case_id": "r14_pol"})
-    wjson(wrk_p / "pages.json", {"pages": [{"page": 1, "text": "The catalyst does not improve conversion yield."}]})
-    bad_np = {
-        "case_id": "r14_pol",
-        "status": "completed",
-        "sources": [{"path": "demo.txt"}],
-        "uncertainty": [],
-        "change_records": [{"step": "adv"}],
-        "nanopubs": [{
-            "id": "NP_BAD",
-            "assertion": {"subject": "Catalyst", "predicate": "improves", "canonical_relation": "improves", "object": "conversion yield", "conditions": "", "polarity": "positive"},
-            "provenance": {"owner": "paper_authors", "reported_by": "paper_authors", "transmission": "direct", "page": 1, "evidence_quote": "The catalyst does not improve conversion yield.", "evidence_strength": "E1_explicit", "confidence_basis": "explicit_quote"},
-            "pubinfo": {"paper_title": "Demo", "identifier": "demo.txt"},
-        }],
+    # 3. Red-Blue Verifier Matrix (Bad MUST FAIL + Boundary Good MUST PASS)
+    inp_v, wrk_v, out_v = prep("r14_red_blue")
+    wjson(inp_v / "case.json", {"case_id": "r14_rb"})
+    wjson(wrk_v / "idx.json", {
+        "paper_meta": {"S1": {"location_type": "pdf_page"}, "S2": {"location_type": "paragraph_id"}},
+        "units": [
+            {"unit_id": "U001", "source_id": "S1", "location_type": "pdf_page", "page": 1, "section": "Results", "text": "Unlike Method X which fails to converge, Bi2Te3 achieves 1.25×10−3 S/m and 94.2% efficiency under argon."},
+            {"unit_id": "U002", "source_id": "S2", "location_type": "paragraph_id", "paragraph_id": "p_9", "section": "Results", "text": "Catalyst Y converts 80% CO2 at 400 K."},
+        ],
+    })
+    good_np = {
+        "id": "NP_1",
+        "assertion": {"subject": "Bi2Te3", "predicate": "achieves", "canonical_relation": "achieves", "object": "94.2% efficiency", "conditions": "under argon", "polarity": "positive"},
+        "provenance": {"unit_id": "U001", "source_id": "S1", "location_type": "pdf_page", "page": 1, "section": "Results", "evidence_quote": "Unlike Method X which fails to converge, Bi₂Te₃ achieves 1.25×10−3 S/m ... 94.2% efficiency under argon.", "owner": "paper_authors", "reported_by": "paper_authors", "transmission": "direct", "evidence_level": "E1_direct_explicit", "confidence": 0.92, "confidence_basis": "Verbatim result."},
+        "pubinfo": {"paper_title": "Demo", "authors": "A. Author", "year": "2026", "version": "v1", "identifier": "doi:10.1/d", "source_file": "d.pdf", "source_id": "S1"},
     }
-    wjson(out_p / "res.json", bad_np)
-    wjson(out_p / "np.jsonld", {"@graph": bad_np["nanopubs"]})
-    rc_pol, out_pol = run_py(sk / "verify_nanopub.py", ["--case-json", str(inp_p / "case.json"), "--pages-json", str(wrk_p / "pages.json"), "--jsonld", str(out_p / "np.jsonld"), "--result", str(out_p / "res.json")])
-    out_cases.append({"case": "r14_adv_polarity_conflict", "ok": rc_pol != 0 and "polarity" in out_pol, "detail": {"rc": rc_pol}})
+    good_res = {"case_id": "r14_rb", "status": "completed", "sources": [{"source_id": "S1"}], "uncertainty": [], "change_records": [{"step": "x"}], "nanopubs": [good_np]}
+    wjson(out_v / "good_r.json", good_res)
+    wjson(out_v / "good_ld.json", {"@context": {}, "@graph": [good_np]})
+    rc_good_edge, out_ge = run_py(ver, ["--case-json", str(inp_v / "case.json"), "--index", str(wrk_v / "idx.json"), "--jsonld", str(out_v / "good_ld.json"), "--result", str(out_v / "good_r.json"), "--strict"])
+
+    bad_checks = []
+    # Bad 1: numeric hallucination (99.8% not in U001)
+    b1 = json.loads(json.dumps(good_res))
+    b1["nanopubs"][0]["assertion"]["object"] = "99.8% efficiency"
+    wjson(out_v / "b1.json", b1); wjson(out_v / "b1_ld.json", {"@context": {}, "@graph": b1["nanopubs"]})
+    rc_b1, _ = run_py(ver, ["--case-json", str(inp_v / "case.json"), "--index", str(wrk_v / "idx.json"), "--jsonld", str(out_v / "b1_ld.json"), "--result", str(out_v / "b1.json"), "--strict"])
+    bad_checks.append(("numeric_hallucination", rc_b1 != 0))
+    # Bad 2: JATS fabricated page=1
+    b2 = json.loads(json.dumps(good_res))
+    b2["nanopubs"][0]["provenance"].update({"unit_id": "U002", "source_id": "S2", "location_type": "paragraph_id", "paragraph_id": "p_9", "page": 1, "evidence_quote": "Catalyst Y converts 80% CO2 at 400 K."})
+    b2["nanopubs"][0]["assertion"]["object"] = "80% CO2 conversion"
+    wjson(out_v / "b2.json", b2); wjson(out_v / "b2_ld.json", {"@context": {}, "@graph": b2["nanopubs"]})
+    rc_b2, _ = run_py(ver, ["--case-json", str(inp_v / "case.json"), "--index", str(wrk_v / "idx.json"), "--jsonld", str(out_v / "b2_ld.json"), "--result", str(out_v / "b2.json"), "--strict"])
+    bad_checks.append(("jats_fake_page", rc_b2 != 0))
+    # Bad 3: secondary with paper_authors
+    b3 = json.loads(json.dumps(good_res))
+    b3["nanopubs"][0]["provenance"]["transmission"] = "secondary"
+    wjson(out_v / "b3.json", b3); wjson(out_v / "b3_ld.json", {"@context": {}, "@graph": b3["nanopubs"]})
+    rc_b3, _ = run_py(ver, ["--case-json", str(inp_v / "case.json"), "--index", str(wrk_v / "idx.json"), "--jsonld", str(out_v / "b3_ld.json"), "--result", str(out_v / "b3.json"), "--strict"])
+    bad_checks.append(("secondary_bad_owner", rc_b3 != 0))
+    # Bad 4: E4_speculative with high confidence 0.95
+    b4 = json.loads(json.dumps(good_res))
+    b4["nanopubs"][0]["provenance"]["evidence_level"] = "E4_speculative"
+    b4["nanopubs"][0]["provenance"]["confidence"] = 0.95
+    wjson(out_v / "b4.json", b4); wjson(out_v / "b4_ld.json", {"@context": {}, "@graph": b4["nanopubs"]})
+    rc_b4, _ = run_py(ver, ["--case-json", str(inp_v / "case.json"), "--index", str(wrk_v / "idx.json"), "--jsonld", str(out_v / "b4_ld.json"), "--result", str(out_v / "b4.json"), "--strict"])
+    bad_checks.append(("speculative_high_conf", rc_b4 != 0))
+
+    out_cases.append({
+        "case": "r14_red_blue_verifier_matrix",
+        "ok": rc_good_edge == 0 and all(ok for _, ok in bad_checks),
+        "detail": {"good_boundary_rc": rc_good_edge, "good_tail": out_ge[-120:], "bad_blocked": bad_checks},
+    })
     return out_cases
 
 
 def stress_r15() -> list[dict[str, Any]]:
+    import time
+    import xml.etree.ElementTree as ET
+
     sk = SKILLS / "reading-15-knowledge-graph" / "scripts"
-    # 3-paper incremental merge: Attention -> BERT -> LoRA
-    inp, wrk, out = prep("r15_3paper_merge")
-    wjson(inp / "c1.json", {"case_id": "p1", "pdf_path": str(BM / "arxiv_1706_03762" / "paper.pdf")})
-    rc1, _ = run_py(sk / "kg_engine.py", ["--mode", "build", "--case-json", str(inp / "c1.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
-    wjson(inp / "c2.json", {"case_id": "p2", "pdf_path": str(BM / "arxiv_1810_04805" / "paper.pdf")})
-    rc2, _ = run_py(sk / "kg_engine.py", ["--mode", "merge", "--existing-kg", str(out / "knowledge_graph.json"), "--case-json", str(inp / "c2.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
-    wjson(inp / "c3.json", {"case_id": "p3", "pdf_path": str(BM / "arxiv_2106_09685" / "paper.pdf")})
-    rc3, _ = run_py(sk / "kg_engine.py", ["--mode", "merge", "--existing-kg", str(out / "knowledge_graph.json"), "--case-json", str(inp / "c3.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
-    rc_v, _ = run_py(sk / "verify_kg.py", ["--case-json", str(inp / "c3.json"), "--pages-json", str(wrk / "none.json"), "--kg", str(out / "knowledge_graph.json"), "--result", str(out / "result.json")])
-    kg = json.loads((out / "knowledge_graph.json").read_text(encoding="utf-8"))
-    ok_3 = rc1 == 0 and rc2 == 0 and rc3 == 0 and rc_v == 0 and len(kg["edges"]) >= 8
+    tool = sk / "kg_tool.py"
+    ver = sk / "verify_kg.py"
+    out_cases: list[dict[str, Any]] = []
 
-    # Homonym protection test
-    inp_h, wrk_h, out_h = prep("r15_homonym")
-    (inp_h / "hom.txt").write_text(
-        "Bidirectional Encoder Representations from Transformers (BERT) uses self-attention. Bidirectional Encoder Representations from Transformers (BERT) improves GLUE.\n"
-        "Bit Error Rate Tester (BERT) measures signal noise. Bit Error Rate Tester (BERT) uses coaxial probes.\n",
+    # 1. Dual-Paper JATS + corpus-manifest.json + material.json dedup + secondary-publisher.xml formula diff + Radar + Non-Merge + 3 Real Queries + GraphML + Incremental Merge
+    inp, wrk, out = prep("r15_jats_xml_dual")
+    wjson(inp / "corpus-manifest.json", {
+        "papers": [
+            {"source_id": "paper_primary", "doi": "10.1000/p1", "title": "Inductive Graph Representations", "authors": "W. Hamilton", "file": "primary-material.json"},
+            {"source_id": "paper_secondary", "doi": "10.1000/p2", "title": "Low-Label Graph Regimes & BERT Signal Testing", "authors": "J. Doe", "file": "secondary-material.json", "xml_path": "secondary-publisher.xml"},
+        ]
+    })
+    wjson(inp / "primary-material.json", {
+        "paragraphs": [
+            {"paragraph_id": "p1_s1", "section": "Experiments", "text": "GraphSAGE outperforms GCN on PPI benchmarks. Bit Error Rate Tester (BERT) measures signal noise at 300 K."}
+        ]
+    })
+    wjson(inp / "secondary-material.json", {
+        "paragraphs": [
+            {"paragraph_id": "p2_s4", "section": "Results", "text": "GCN outperforms GraphSAGE on Cora under low-label regimes at 103 samples. Bidirectional Encoder Representations from Transformers (BERT) improves GLUE."}
+        ]
+    })
+    (inp / "secondary-publisher.xml").write_text(
+        '<article><body><sec><title>Results</title><p id="p2_s4">GCN outperforms GraphSAGE on Cora under low-label regimes at 10<sup>3</sup> samples. Bidirectional Encoder Representations from Transformers (BERT) improves GLUE.</p></sec></body></article>',
         encoding="utf-8",
     )
-    wjson(inp_h / "case.json", {"case_id": "r15_hom", "text_path": "hom.txt"})
-    run_py(sk / "kg_engine.py", ["--mode", "build", "--case-json", str(inp_h / "case.json"), "--work-dir", str(wrk_h), "--output-dir", str(out_h)])
-    res_h = json.loads((out_h / "result.json").read_text(encoding="utf-8"))
-    has_conflict = any(u.get("issue") == "homonym_acronym_conflict" for u in res_h.get("uncertainty", []))
+    # Duplicate combined file that MUST NOT be double-counted
+    wjson(inp / "material.json", {"paragraphs": [{"paragraph_id": "dup", "text": "Should never be ingested alongside primary/secondary"}]})
+    wjson(inp / "case.json", {"case_id": "r15_jats", "output_contract": {"case_id": "", "nodes": [], "edges": [], "queries": [], "merge_records": [], "non_merge_records": [], "homonym_conflicts": [], "status": "", "sources": [], "uncertainty": [], "change_records": []}})
 
-    # Materials/researcher entity typing + cross-paper supports vs contradicts conflict + empty query honest status
-    inp_m, wrk_m, out_m = prep("r15_mat_conflict")
-    (inp_m / "pa.txt").write_text(
-        "Bi2Te3 film supports high thermoelectric Seebeck Voltage reported by Smith et al. (2020). "
-        "Bi2Te3 film improves Seebeck Voltage across Smith et al. (2020) benchmarks.\n",
-        encoding="utf-8",
-    )
-    (inp_m / "pb.txt").write_text(
-        "Bi2Te3 film contradicts claimed Seebeck Voltage enhancements. "
-        "Bi2Te3 film contradicts Smith et al. (2020) Seebeck Voltage gains.\n",
-        encoding="utf-8",
-    )
-    wjson(inp_m / "ca.json", {"case_id": "r15_a", "text_path": "pa.txt"})
-    wjson(inp_m / "cb.json", {"case_id": "r15_b", "text_path": "pb.txt"})
-    run_py(sk / "kg_engine.py", ["--mode", "build", "--case-json", str(inp_m / "ca.json"), "--work-dir", str(wrk_m), "--output-dir", str(out_m)])
-    run_py(sk / "kg_engine.py", ["--mode", "merge", "--existing-kg", str(out_m / "knowledge_graph.json"), "--case-json", str(inp_m / "cb.json"), "--work-dir", str(wrk_m), "--output-dir", str(out_m)])
-    kg_m = json.loads((out_m / "knowledge_graph.json").read_text(encoding="utf-8"))
-    res_m = json.loads((out_m / "result.json").read_text(encoding="utf-8"))
-    etypes = {n.get("entity_type") for n in kg_m.get("nodes", [])}
-    merge_conflicts = kg_m.get("merge_log", {}).get("conflicts", [])
+    rc_i, msg_i = run_py(tool, ["ingest", "--case-json", str(inp / "case.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
+    rc_neg, _ = run_py(ver, ["--case-json", str(inp / "case.json"), "--index", str(wrk / "corpus_index.json"), "--kg", str(out / "result.json"), "--result", str(out / "result.json"), "--strict"])
+    pack_txt = (wrk / "reading_pack.md").read_text(encoding="utf-8") if (wrk / "reading_pack.md").is_file() else ""
+    idx_data = json.loads((wrk / "corpus_index.json").read_text(encoding="utf-8")) if (wrk / "corpus_index.json").is_file() else {}
+    xml_note_ok = "[XML_FORMULA_NOTE:" in pack_txt and "10^{3}" in pack_txt
+    dedup_ok = len(idx_data.get("sources", [])) == 2
 
-    # Empty query check on minimal text with no comparison edges
-    inp_q, wrk_q, out_q = prep("r15_empty_query")
-    (inp_q / "q.txt").write_text("Bi2Te3 samples sit inside the cryostat chamber.\n", encoding="utf-8")
-    wjson(inp_q / "cq.json", {"case_id": "r15_eq", "text_path": "q.txt"})
-    run_py(sk / "kg_engine.py", ["--mode", "build", "--case-json", str(inp_q / "cq.json"), "--work-dir", str(wrk_q), "--output-dir", str(out_q)])
-    res_q = json.loads((out_q / "result.json").read_text(encoding="utf-8"))
-    q2_empty = any(q.get("query_id") == "Q2" and q.get("status") == "no_matching_relations_reported" for q in res_q.get("queries", []))
-    ok_mat = ("material" in etypes) and ("researcher" in etypes) and bool(merge_conflicts) and q2_empty
+    # Mock-LLM per-paper compact drafts (S1 & S2)
+    wjson(wrk / "kg_S1.json", {
+        "source_id": "paper_primary",
+        "nodes": [
+            {"id": "P1_N1", "label": "GraphSAGE", "entity_type": "method", "aliases": ["GraphSAGE"], "unit_id": "U001"},
+            {"id": "P1_N2", "label": "GCN", "entity_type": "method", "aliases": ["GCN"], "unit_id": "U001"},
+            {"id": "P1_N3", "label": "Bit Error Rate Tester (BERT)", "entity_type": "method", "aliases": ["BERT"], "unit_id": "U001"},
+        ],
+        "edges": [
+            {"source": "P1_N1", "target": "P1_N2", "relation": "outperforms", "conditions": "on PPI benchmarks", "attribution": "author_claim", "unit_id": "U001", "quote_hint": "GraphSAGE outperforms GCN on PPI benchmarks"},
+            {"source": "P1_N3", "target": "P1_N1", "relation": "compares", "conditions": "300 K", "attribution": "author_claim", "unit_id": "U001", "quote_hint": "Bit Error Rate Tester (BERT) measures signal noise at 300 K."},
+        ],
+    })
+    wjson(wrk / "kg_S2.json", {
+        "source_id": "paper_secondary",
+        "nodes": [
+            {"id": "P2_N1", "label": "GraphSAGE", "entity_type": "method", "aliases": ["GraphSAGE"], "unit_id": "U002"},
+            {"id": "P2_N2", "label": "GCN", "entity_type": "method", "aliases": ["GCN"], "unit_id": "U002"},
+            {"id": "P2_N3", "label": "Bidirectional Encoder Representations from Transformers (BERT)", "entity_type": "method", "aliases": ["BERT"], "unit_id": "U002"},
+        ],
+        "edges": [
+            {"source": "P2_N2", "target": "P2_N1", "relation": "outperforms", "conditions": "on Cora under low-label regimes at 103 samples", "attribution": "author_claim", "unit_id": "U002", "quote_hint": "GCN outperforms GraphSAGE on Cora under low-label regimes at 103 samples."},
+        ],
+        "homonym_conflicts": [{"acronym": "BERT", "nodes": ["Bit Error Rate Tester (BERT)", "Bidirectional Encoder Representations from Transformers (BERT)"], "rationale": "Signal tester vs language model."}],
+    })
+    rc_aud, m_aud = run_py(tool, ["merge", "--base", str(wrk / "kg_S1.json"), "--incoming", str(wrk / "kg_S2.json"), "--index", str(wrk / "corpus_index.json"), "--audit"])
+    aud_obj = json.loads(m_aud) if m_aud.strip().startswith("{") else {}
+    radar_ok = bool(aud_obj.get("homonym_candidates")) and bool(aud_obj.get("conflict_candidates"))
 
-    # Single-mention cross-paper contradiction + Chinese KG auto-merge build
-    inp_s, wrk_s, out_s = prep("r15_zh_single_conflict")
-    (inp_s / "zh1.txt").write_text("《理性世界观》支持自然律。硅基催化提升产率。\n", encoding="utf-8")
-    (inp_s / "zh2.txt").write_text("《理性世界观》反驳自然律。硅基催化矛盾传统模型。\n", encoding="utf-8")
-    wjson(inp_s / "cs.json", {"case_id": "r15_zh", "files": ["zh1.txt", "zh2.txt"]})
-    rc_zs, _ = run_py(sk / "kg_engine.py", ["--mode", "build", "--case-json", str(inp_s / "cs.json"), "--work-dir", str(wrk_s), "--output-dir", str(out_s)])
-    rc_zv, _ = run_py(sk / "verify_kg.py", ["--case-json", str(inp_s / "cs.json"), "--pages-json", str(wrk_s / "source_pages.json"), "--kg", str(out_s / "knowledge_graph.json"), "--result", str(out_s / "result.json")])
-    kg_zs = json.loads((out_s / "knowledge_graph.json").read_text(encoding="utf-8"))
-    ok_zh_single = (
-        rc_zs == 0 and rc_zv == 0
-        and any("理性世界观" in n.get("label", "") for n in kg_zs.get("nodes", []))
-        and bool(kg_zs.get("edges"))
-        and bool(kg_zs.get("merge_log", {}).get("conflicts"))
-        and len(kg_zs.get("queries", [])) >= 3
-    )
+    wjson(wrk / "merge_decisions.json", {
+        "merge_records": [
+            {"labels_or_ids": ["P1_N1", "P2_N1"], "canonical_label": "GraphSAGE", "entity_type": "method", "rationale": "Same GNN architecture.", "evidence_units": ["U001", "U002"]},
+            {"labels_or_ids": ["P1_N2", "P2_N2"], "canonical_label": "GCN", "entity_type": "method", "rationale": "Same GNN baseline.", "evidence_units": ["U001", "U002"]},
+        ],
+        "non_merge_records": [
+            {"labels_or_ids": ["P1_N3", "P2_N3"], "shared_term": "BERT", "reason": "homonym_conflict", "rationale": "Bit Error Rate Tester vs Transformer LM."},
+        ],
+    })
+    rc_mrg, _ = run_py(tool, ["merge", "--base", str(wrk / "kg_S1.json"), "--incoming", str(wrk / "kg_S2.json"), "--decisions", str(wrk / "merge_decisions.json"), "--index", str(wrk / "corpus_index.json"), "--out", str(out / "knowledge_graph.json")])
+    wjson(wrk / "qspec.json", [
+        {"query_id": "Q1", "question": "GraphSAGE neighborhood?", "op": "neighbors", "node": "GraphSAGE", "hops": 1},
+        {"query_id": "Q2", "question": "Cross-paper bridges & non-merges?", "op": "cross-paper-bridge"},
+        {"query_id": "Q3", "question": "Conflicts and homonyms?", "op": "conflicts"},
+    ])
+    rc_q, _ = run_py(tool, ["query", "--kg", str(out / "knowledge_graph.json"), "--spec", str(wrk / "qspec.json"), "--update-kg"])
+    rc_e, _ = run_py(tool, ["export", "--kg", str(out / "knowledge_graph.json"), "--case-json", str(inp / "case.json"), "--output-dir", str(out), "--status", "completed"])
+    rc_v, msg_v = run_py(ver, ["--case-json", str(inp / "case.json"), "--index", str(wrk / "corpus_index.json"), "--kg", str(out / "knowledge_graph.json"), "--result", str(out / "result.json"), "--graphml", str(out / "knowledge_graph.graphml"), "--strict"])
+    gml_valid = (out / "knowledge_graph.graphml").is_file() and ET.parse(str(out / "knowledge_graph.graphml")).getroot() is not None
 
-    return [
-        {"case": "r15_3paper_merge_alias_edges", "ok": ok_3, "detail": {"nodes": len(kg["nodes"]), "edges": len(kg["edges"]), "merge_log": kg.get("merge_log")}},
-        {"case": "r15_homonym_protection", "ok": has_conflict, "detail": {"uncertainty": res_h.get("uncertainty")}},
-        {"case": "r15_mat_researcher_conflict_empty_q", "ok": ok_mat, "detail": {"entity_types": sorted(etypes), "conflicts": merge_conflicts, "q2_empty": q2_empty}},
-        {"case": "r15_zh_single_mention_conflict_automerges", "ok": ok_zh_single, "detail": {"nodes": len(kg_zs.get("nodes", [])), "edges": len(kg_zs.get("edges", [])), "conflicts": kg_zs.get("merge_log", {}).get("conflicts", [])}},
-    ]
+    # Incremental ID preservation merge check on top of knowledge_graph.json
+    kg_before = json.loads((out / "knowledge_graph.json").read_text(encoding="utf-8"))
+    orig_ids = {n["label"]: n["id"] for n in kg_before.get("nodes", [])}
+    wjson(wrk / "kg_S3.json", {
+        "source_id": "paper_primary",
+        "nodes": [{"id": "P3_N1", "label": "PPI", "entity_type": "dataset_or_benchmark", "unit_id": "U001"}],
+        "edges": [{"source": "GraphSAGE", "target": "PPI", "relation": "evaluated_on", "conditions": "PPI", "unit_id": "U001", "quote_hint": "GraphSAGE outperforms GCN on PPI benchmarks."}],
+    })
+    rc_inc, _ = run_py(tool, ["merge", "--base", str(out / "knowledge_graph.json"), "--incoming", str(wrk / "kg_S3.json"), "--index", str(wrk / "corpus_index.json"), "--out", str(out / "kg_inc.json")])
+    kg_after = json.loads((out / "kg_inc.json").read_text(encoding="utf-8")) if (out / "kg_inc.json").is_file() else {}
+    ids_after = {n["label"]: n["id"] for n in kg_after.get("nodes", [])}
+    id_preserved = all(ids_after.get(k) == v for k, v in orig_ids.items())
+
+    out_cases.append({
+        "case": "r15_dual_jats_xml_radar_queries_inc_merge",
+        "ok": rc_i == 0 and rc_neg != 0 and xml_note_ok and dedup_ok and rc_aud == 0 and radar_ok and rc_mrg == 0 and rc_q == 0 and rc_e == 0 and rc_v == 0 and gml_valid and rc_inc == 0 and id_preserved,
+        "detail": {"xml_note_ok": xml_note_ok, "dedup_ok": dedup_ok, "radar_ok": radar_ok, "verify_rc": rc_v, "id_preserved": id_preserved, "verify_tail": msg_v[-180:]},
+    })
+
+    # 2. Real PDFs + Torture PDFs ingest check
+    for tag, pdf, exp_status in [
+        ("r15_cs_attn", BM / "arxiv_1706_03762" / "paper.pdf", "in_progress"),
+        ("r15_zh_twocol", BM / "local_zh_twocol.pdf", "in_progress"),
+        ("r15_torture_encrypted", BM / "torture" / "encrypted_locked.pdf", "partial"),
+        ("r15_torture_garbled", BM / "torture" / "garbled_mojibake.pdf", "partial"),
+    ]:
+        in_p, w_p, o_p = prep(tag)
+        wjson(in_p / "case.json", {"case_id": tag, "pdf_path": str(pdf)})
+        t0 = time.monotonic()
+        rc_p, msg_p = run_py(tool, ["ingest", "--case-json", str(in_p / "case.json"), "--work-dir", str(w_p), "--output-dir", str(o_p)])
+        dt = time.monotonic() - t0
+        res_p = json.loads((o_p / "result.json").read_text(encoding="utf-8"))
+        out_cases.append({"case": tag, "ok": rc_p == 0 and dt <= 15.0 and "Traceback" not in msg_p and res_p.get("status") == exp_status, "detail": {"sec": round(dt, 2), "status": res_p.get("status")}})
+
+    # Missing source check
+    in_m, w_m, o_m = prep("r15_missing")
+    wjson(in_m / "case.json", {"case_id": "r15_miss", "pdf_path": "does_not_exist.pdf"})
+    rc_ms, _ = run_py(tool, ["ingest", "--case-json", str(in_m / "case.json"), "--work-dir", str(w_m), "--output-dir", str(o_m)])
+    res_ms = json.loads((o_m / "result.json").read_text(encoding="utf-8"))
+    out_cases.append({"case": "r15_missing_source", "ok": rc_ms == 1 and res_ms.get("status") == "failed", "detail": {"rc": rc_ms, "status": res_ms.get("status")}})
+
+    # 3. Red-Blue Verifier Matrix (#5)
+    inp_rb, wrk_rb, out_rb = prep("r15_red_blue")
+    wjson(inp_rb / "case.json", {"case_id": "r15_rb"})
+    wjson(wrk_rb / "idx.json", {
+        "paper_meta": {"S1": {"location_type": "paragraph_id"}, "S2": {"location_type": "paragraph_id"}},
+        "units": [
+            {"unit_id": "U001", "source_id": "S1", "location_type": "paragraph_id", "paragraph_id": "p1", "section": "S1", "text": "SC achieves 92.4% yield at 300 K."},
+            {"unit_id": "U002", "source_id": "S2", "location_type": "paragraph_id", "paragraph_id": "p2", "section": "S2", "text": "SC achieves 41.0% yield at 500 K."},
+        ],
+    })
+    good_kg_rb = {
+        "case_id": "r15_rb", "status": "completed",
+        "sources": [{"source_id": "S1", "doi": "10.1/a", "title": "Paper One"}, {"source_id": "S2", "doi": "10.1/b", "title": "Paper Two"}],
+        "uncertainty": [], "change_records": [{"step": "rb"}],
+        "nodes": [
+            {"id": "N_001", "label": "SC", "entity_type": "material", "provenance": [{"unit_id": "U001", "source_id": "S1", "location_type": "paragraph_id", "paragraph_id": "p1", "evidence_snippet": "SC achieves 92.4% yield at 300 K."}]},
+            {"id": "N_002", "label": "SC", "entity_type": "material", "provenance": [{"unit_id": "U002", "source_id": "S2", "location_type": "paragraph_id", "paragraph_id": "p2", "evidence_snippet": "SC achieves 41.0% yield at 500 K."}]},
+        ],
+        "edges": [
+            {"id": "E_001", "source": "N_001", "target": "N_002", "relation": "compares", "conditions": "300 K vs 500 K", "provenance": {"unit_id": "U001", "source_id": "S1", "location_type": "paragraph_id", "paragraph_id": "p1", "evidence_snippet": "SC achieves 92.4% yield at 300 K."}},
+            {"id": "E_002", "source": "N_002", "target": "N_001", "relation": "compares", "conditions": "500 K vs 300 K", "provenance": {"unit_id": "U002", "source_id": "S2", "location_type": "paragraph_id", "paragraph_id": "p2", "evidence_snippet": "SC achieves 41.0% yield at 500 K."}},
+        ],
+        "non_merge_records": [{"labels_or_ids": ["N_001", "N_002"], "shared_term": "SC", "reason": "different_sample", "rationale": "Distinct thermal conditions 300 K vs 500 K."}],
+        "queries": [
+            {"query_id": "Q1", "question": "N_001?", "op": "neighbors", "status": "answered", "matched_node_ids": ["N_001"], "matched_edges": [{"id": "E_001", "source": "N_001", "target": "N_002"}]},
+            {"query_id": "Q2", "question": "Bridge?", "op": "cross-paper-bridge", "status": "answered", "matched_node_ids": ["N_001", "N_002"], "matched_edges": [{"id": "E_002", "source": "N_002", "target": "N_001"}]},
+            {"query_id": "Q3", "question": "Empty?", "op": "conflicts", "status": "no_matching_relations_reported", "matched_node_ids": [], "matched_edges": []},
+        ],
+    }
+    wjson(out_rb / "gk.json", good_kg_rb)
+    rc_g_nonmerge, msg_gnm = run_py(ver, ["--case-json", str(inp_rb / "case.json"), "--index", str(wrk_rb / "idx.json"), "--kg", str(out_rb / "gk.json"), "--result", str(out_rb / "gk.json"), "--strict"])
+
+    bad5 = []
+    # Bad A: undocumented duplicate label
+    bA = json.loads(json.dumps(good_kg_rb)); bA["non_merge_records"] = []; bA["merge_records"] = [{"kept_id": "N_X"}]
+    wjson(out_rb / "bA.json", bA)
+    bad5.append(("undoc_dup_label", run_py(ver, ["--case-json", str(inp_rb / "case.json"), "--index", str(wrk_rb / "idx.json"), "--kg", str(out_rb / "bA.json"), "--result", str(out_rb / "bA.json"), "--strict"])[0] != 0))
+    # Bad B: duplicated DOI across S1 & S2
+    bB = json.loads(json.dumps(good_kg_rb)); bB["sources"][1]["doi"] = "10.1/a"
+    wjson(out_rb / "bB.json", bB)
+    bad5.append(("dup_doi_contam", run_py(ver, ["--case-json", str(inp_rb / "case.json"), "--index", str(wrk_rb / "idx.json"), "--kg", str(out_rb / "bB.json"), "--result", str(out_rb / "bB.json"), "--strict"])[0] != 0))
+    # Bad C: Paper 2 missing from edges
+    bC = json.loads(json.dumps(good_kg_rb)); bC["edges"] = [bC["edges"][0]]; bC["queries"][1]["matched_edges"] = []
+    wjson(out_rb / "bC.json", bC)
+    bad5.append(("missing_paper2_edges", run_py(ver, ["--case-json", str(inp_rb / "case.json"), "--index", str(wrk_rb / "idx.json"), "--kg", str(out_rb / "bC.json"), "--result", str(out_rb / "bC.json"), "--strict"])[0] != 0))
+    # Bad D: JATS fake page=1 + numeric hallucination
+    bD = json.loads(json.dumps(good_kg_rb)); bD["edges"][0]["conditions"] = "at 999 K"; bD["edges"][0]["provenance"]["page"] = 1
+    wjson(out_rb / "bD.json", bD)
+    bad5.append(("jats_page_and_num_halluc", run_py(ver, ["--case-json", str(inp_rb / "case.json"), "--index", str(wrk_rb / "idx.json"), "--kg", str(out_rb / "bD.json"), "--result", str(out_rb / "bD.json"), "--strict"])[0] != 0))
+    # Bad E: empty shell queries (only 1 non-empty)
+    bE = json.loads(json.dumps(good_kg_rb)); bE["queries"][1]["matched_node_ids"] = []; bE["queries"][1]["matched_edges"] = []
+    wjson(out_rb / "bE.json", bE)
+    bad5.append(("shell_queries_blocked", run_py(ver, ["--case-json", str(inp_rb / "case.json"), "--index", str(wrk_rb / "idx.json"), "--kg", str(out_rb / "bE.json"), "--result", str(out_rb / "bE.json"), "--strict"])[0] != 0))
+
+    out_cases.append({
+        "case": "r15_red_blue_verifier_matrix",
+        "ok": rc_g_nonmerge == 0 and all(ok for _, ok in bad5),
+        "detail": {"documented_non_merge_rc": rc_g_nonmerge, "good_tail": msg_gnm[-120:], "bad_blocked": bad5},
+    })
+    return out_cases
 
 
 def stress_w02() -> list[dict[str, Any]]:

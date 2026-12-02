@@ -1,23 +1,26 @@
 # Edge Cases — Reading 15 Knowledge Graph
 
-1. **JATS / Manifest Dual-Paper Inputs vs. PDF Pages**
-   - When `corpus-manifest.json`, `primary-material.json`, `secondary-material.json`, or JATS `*.xml` are provided without PDFs, record `source_id` and `paragraph_id` in every node/edge provenance and never fabricate `page: 1`. Avoid double-ingesting combined `material.json` or duplicate format files for the same `source_id`/DOI.
+1. **Dual-Paper JATS Manifest Deduplication & Metadata Isolation**
+   - `corpus-manifest.json` serves as the authoritative paper list. Individual `primary-material.json` and `secondary-material.json` are ingested once while combined `material.json` or duplicate same-paper `.md` files are deduplicated—never counted as separate papers.
+   - Root DOI, title, and authors belong strictly to Paper 1 and are never copied onto Paper 2.
+   - Always record `source_id` + JATS `paragraph_id` + verbatim snippet; **never** fabricate `page: 1` for JATS/JSON sources.
 
-2. **Homonym & Ambiguous Acronym Protection**
-   - Validate initials alignment for `Full Name (ACR)` (supporting both Title-Case and lowercase expansions like `neural machine translation (NMT)`). Never merge distinct expansions sharing an acronym (e.g., `BERT` = language model vs. `Bit Error Rate Tester`), and record `homonym_acronym_conflict` in `uncertainty`.
+2. **XML Inline Formula / Sub-Superscript Restoration**
+   - JSON materials often linearize inline math and super/subscripts (`10^{3}` -> `103`, `Bi_{2}Te_{3}` -> `Bi2Te3`, `T_{c}` -> `Tc`).
+   - `kg_tool.py ingest` automatically diffs any accompanying `secondary-publisher.xml` against JSON paragraphs and injects `[XML_FORMULA_NOTE: ...]` directly under affected units in `reading_pack.md`—no need to load large raw XML files manually.
 
-3. **Passive Voice & Prepositional Lead-In Directionality**
-   - Reverse agent/patient for passive predicates (`"Baseline GCN is outperformed by GraphSAGE"` -> `GraphSAGE --(outperforms)--> Baseline GCN`).
-   - Disambiguate lead-ins (`"Compared to GPT-3, LoRA..."` -> `LoRA --(compares)--> GPT-3`; `"On OpenKnot57, KnitNet achieves..."` -> `KnitNet --(evaluated_on)--> OpenKnot57`).
+3. **Shared Terminology Without Over-Merging (Non-Merge Guardrail)**
+   - Identical generic terms (`Bi2Te3`, `catalyst`, `CNN`, `accuracy`, `SC`) appearing in two papers do **not** imply the same physical sample, model checkpoint, dataset split, or experimental conditions.
+   - Keep distinct experimental instances as separate nodes (e.g., `Bi2Te3 film [S1: 300K]` vs. `Bi2Te3 film [S2: annealed 500K]`), record them in `non_merge_records`, and let `verify_kg.py` validate them cleanly without false duplicate errors.
 
-4. **Attribution Separation & Citation Non-Edge Protection**
-   - Separate `author_claim` from `reported_prior_work`. Never connect two cited researchers (`Houlsby et al. --(improves)--> Liu et al.`) or treat a researcher citation as a dataset (`evaluated_on -> Radford et al.`).
+4. **Passive Voice, Comparative Lead-Ins & Secondary Citations**
+   - Reverse agent/patient on passive predicates (`"Baseline GCN is outperformed by GraphSAGE"` -> `GraphSAGE --(outperforms)--> Baseline GCN`).
+   - Tag cited literature findings as `attribution: "reported_prior_work"` and never merge prior author comparisons into the current paper's experimental conclusions.
 
-5. **Non-Content Section & Garbled PDF Exclusion**
-   - Exclude `References`, `Acknowledgments`, Page 1 author/email/affiliation headers, and numeric table rows from node/edge extraction. Mark encrypted or mojibake PDFs in `uncertainty` (`status: "partial"`) without emitting corrupted operator tokens (`Tj Tw Tc Tf`).
+5. **Honest Boundaries & Missing Modalities**
+   - Never hallucinate image pixel measurements, figure-only axis values absent from text/captions, or supplementary tables not present in `/input/`.
+   - Preserve within-source contradictions and cross-paper conflicts (`supports` vs. `contradicts`, reciprocal `outperforms` under different benchmarks) explicitly in `merge_log.conflicts` and `conflicts` query results.
 
-6. **Incremental Merge & Cross-Paper Contradictions**
-   - `--mode merge` preserves existing `N_NNN` IDs, merges nodes via label or unambiguous alias, keeps distinct paper provenances separate, and logs conflicting relations (`supports`/`outperforms` vs. `contradicts` or reciprocal `outperforms`) in `merge_log.conflicts` and `uncertainty`.
-
-7. **Honest Empty Query Status & Sync After Manual Edits**
-   - Return `"no_matching_relations_reported"` when no comparative/conflicting edges exist rather than fabricating matches. Always run `kg_engine.py --mode sync` after manual edits to `knowledge_graph.json` before `verify_kg.py --strict`.
+6. **Empty Query Results & Honest Partial Checkpoints**
+   - If a parameterized query yields zero matching edges, `kg_tool.py query` reports `status: "no_matching_relations_reported"` rather than inventing subgraph hits.
+   - Always emit an early `--status partial` checkpoint after Paper 1 so partial progress is safely preserved well within the 900s / 64-request budget.

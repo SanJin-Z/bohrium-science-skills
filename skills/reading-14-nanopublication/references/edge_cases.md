@@ -1,27 +1,28 @@
 # Edge Cases — Reading 14 Nanopublication
 
 1. **Secondary Attribution vs. Direct Baseline Comparison**
-   - *Secondary literature report:* `"Smith et al. (2019) showed that Analog C does not inhibit Enzyme B."` -> Strip reporting frame so `subject: "Analog C"`, `polarity: "negative"`, `owner: "Smith et al. (2019)"`, `reported_by: "paper_authors"`, `transmission: "secondary"`.
-   - *Direct comparative claim citing a baseline:* `"KnitNet outperforms target-specific RL (Hu et al., 2026) by 7.8%."` -> This is the authors' own benchmark finding, so keep `owner: "paper_authors"`, `transmission: "direct"`.
+   - *Secondary literature report:* `"Smith et al. (2019) showed that Analog C does not inhibit Enzyme B."` -> `subject: "Analog C"`, `polarity: "negative"`, `owner: "Smith et al. (2019)"`, `reported_by: "paper_authors"`, `transmission: "secondary"`, `evidence_level: "E3_secondary_reported"`.
+   - *Direct baseline comparison:* `"KnitNet outperforms target-specific RL (Hu et al., 2026) by 7.8%."` -> Authors' own empirical finding, so keep `owner: "paper_authors"`, `transmission: "direct"`, `evidence_level: "E1_direct_explicit"`.
 
-2. **Compound & Contrast Clause Splitting**
-   - Split multi-result or contrast clauses (`;`, `, whereas`, `, while`, `, however`, Chinese `，而`/`，然而`/`，但是`) into separate atomic Nanopublications sharing the same `evidence_quote` and `page`, each with its own `polarity` and `owner`.
+2. **Numeric Zero-Hallucination & Table-Derived Claims**
+   - Every salient quantitative value (`94.2%`, `300 K`, `p = 0.004`, `2.4x`) inside `assertion` MUST match a value present in the cited `evidence_quote`/`unit_id`.
+   - When computing a delta or ratio across two table cells or rows (e.g., `+7.8%` improvement computed from `81.2%` vs. `73.4%` in Table 2), cite all relevant units (`unit_ids: ["U041", "U042"]`), set `evidence_level: "E2_table_or_derived"`, and explicitly state the table cells and arithmetic in `confidence_basis`.
 
-3. **Predicate-Scoped Polarity vs. Non-Negating Modifiers**
-   - Flip `polarity` to `"negative"` only when the main predicate is negated (`does not inhibit`, `fails to converge`, `并未提高`, `未能改善`).
-   - Do **not** flip `polarity` on object modifiers (`"outperforms dot-product attention without scaling"`, `"not limited by usual critical slowing down"`) or Chinese non-negating compounds (`不断`, `不同`, `不可避免`, `无线`, `无损`).
+3. **Predicate-Scoped Polarity vs. Object Modifiers**
+   - Use `polarity: "negative"` only when the **main predicate** fails or is negated (`does not inhibit`, `fails to converge`, `并未提高`).
+   - Phrases inside the object/scope (`"outperforms dot-product attention without scaling"`, `"not limited by critical slowing down"`) or non-negating Chinese compounds (`不断`, `不同`, `无线`, `无损`) keep `polarity: "positive"` unless the main verb itself is negated.
+   - Heuristic polarity hints from `verify_nanopub.py` are surfaced as `warnings` (never `--strict` failures) for Step 5 human/agent review.
 
-4. **Abbreviation-Safe & Bilingual Sentence Segmentation**
-   - Protect abbreviations (`et al.`, `Fig.`, `Eq.`, `Ref.`, `i.e.`, `e.g.`, `vs.`) and decimal numbers (`7.8`, `1.00`) during sentence splitting; split Chinese sentences at `。！？` even when no trailing whitespace is present.
+4. **JATS / JSON Paragraph Corpora vs. PDF Pages**
+   - When `location_type == "paragraph_id"`, cite `source_id` + `paragraph_id` only; **never** fabricate `page: 1`.
+   - When multiple independent papers are provided, keep `pubinfo` strictly isolated per `source_id`.
 
-5. **Cross-Table / Cross-Figure Evidence Anchoring**
-   - Preserve explicit anchors (`Table 2`, `Fig. 3a`, `Eq. (4)`) in `provenance.figure_table_refs` and set `evidence_type: "table_or_figure_anchored"`. If a claim relies purely on table cells without narrative prose, manually transcribe the table row into an atomic assertion in Step 2 and run `--sync-from-result`.
+5. **Cross-Page Sentences & Table Blocks**
+   - `ingest` preserves multi-column row structures for tables (`is_table: true`) and adds a 300-character continuation buffer (`cross_page_bridge`) across adjacent PDF pages. Pass `unit_ids: ["U012", "U013"]` in `draft_nanopubs.json` if an assertion spans two consecutive units across a page break.
 
-6. **Pubinfo Disambiguation & arXiv Vertical Stamps**
-   - Never pull citation years from the Abstract (e.g., `WMT 2014`) as the paper's publication year. Prioritize explicit venue/date lines (`NIPS 2017`, `2015 年12 月`) and vertical arXiv side-stamps (`arXiv:1706.03762v7 [cs.CL] 2 Aug 2023`), capturing `version` (`v7`). Never invent missing fields: use `"unknown"`.
+6. **Scanned, Encrypted, Garbled, and Budget-Capped PDFs**
+   - `ingest` runs philref-style A/B/C/X triage: tests `pdftotext` on B-grade degraded pages and runs bounded `tesseract` OCR on C-grade scanned pages (200 DPI, max 6 pages, 15s/page, 60s total budget).
+   - Encrypted, corrupted, or budget-capped pages are logged in `uncertainty` (`encrypted_pdf`, `garbled_or_mojibake_text`, `unreadable_needs_ocr_budget_capped`), exported with `status: "partial"`, and never back-filled with guessed claims.
 
-7. **Encrypted, Scanned, or Garbled PDFs & References Exclusion**
-   - Exclude `References` / `Bibliography` / `Acknowledgments` sections from claim extraction. For encrypted, low-text scanned, or mojibake PDFs, record the exact issue in `uncertainty`, keep `status: "partial"`, and never fabricate claims from corrupted text.
-
-8. **Closed-Loop Sync After Manual / LLM Refinement**
-   - Whenever `result.json` is edited in Steps 2–3, always run `build_nanopub.py --sync-from-result /app/output/result.json --output-dir /app/output` before `verify_nanopub.py --strict` so `nanopubs.jsonld` and `nanopubs.trig` remain synchronized.
+7. **Mode B Tasks (Assertion Auditing & Evidence-Bound QA)**
+   - When `case.json` supplies `candidate_claims` or `questions` with custom `output_contract` fields, treat `candidate_claims` as hypotheses to verify against `reading_pack.md`, mark unsupported/contradicted ones honestly in `output_contract_answers` (`verified_claims`, `answers`, etc.), and cite compiled `NP_###` units.
