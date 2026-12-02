@@ -1,8 +1,27 @@
 # Minimal Illustrative Example (Not Formal Test Output)
 
 ```bash
-python3 /skills/weekly-skill/scripts/citation_manager.py --case-json /input/case.json --renumber --work-dir /app/work --output-dir /app/output
-python3 /skills/weekly-skill/scripts/verify_citations.py --case-json /input/case.json --result /app/output/result.json
+# 1. Deduplicate, renumber (including superscripts & appendix), format, and audit
+python3 /skills/weekly-skill/scripts/citation_manager.py \
+  --case-json /input/case.json \
+  --renumber \
+  --style gbt7714 \
+  --work-dir /app/work \
+  --output-dir /app/output
+
+# 2. Optional deterministic re-sync after manual edits to result.json
+python3 /skills/weekly-skill/scripts/citation_manager.py \
+  --mode sync \
+  --case-json /input/case.json \
+  --work-dir /app/work \
+  --output-dir /app/output \
+  --result /app/output/result.json
+
+# 3. Verify bi-directional consistency, embedded list sync, and strict metadata integrity
+python3 /skills/weekly-skill/scripts/verify_citations.py \
+  --case-json /input/case.json \
+  --result /app/output/result.json \
+  --strict
 ```
 
 ## Illustrative `result.json` Excerpt
@@ -10,8 +29,12 @@ python3 /skills/weekly-skill/scripts/verify_citations.py --case-json /input/case
 {
   "case_id": "example-citations-04",
   "status": "completed",
-  "deduplication_merges": [{"dropped_key": "2", "kept_key": "1", "basis": "exact_doi:10.1000/a"}],
+  "deduplication_merges": [{"dropped_key": "2", "kept_key": "1", "basis": "exact_doi:10.1000/a", "matched_fields": ["doi"]}],
+  "suspected_duplicates": [],
+  "formatted_bibliography": [
+    "[1] SMITH A. Alpha Model[J]. J. Sci, 2022. DOI:10.1000/a."
+  ],
   "orphan_citations": [],
-  "edit_log": {"renumbered": {"3": "2"}}
+  "edit_log": {"renumbered": {"3": "2"}, "disambiguated": {}}
 }
 ```

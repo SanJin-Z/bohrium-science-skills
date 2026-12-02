@@ -9,7 +9,13 @@ Parse real scientific PDFs into structured, source-traceable deliverables withou
 
 ## When to Use
 
-Use this skill whenever a task requires extracting, structuring, or auditing scientific PDFs (especially two-column papers, complex tables, numbered equations/Greek symbols, section hierarchies, references, or scanned/defective PDFs) with verifiable `[[p.N]]` page anchors and honest uncertainty reporting.
+Use this skill whenever a task requires extracting, structuring, or auditing scientific PDFs (especially two-column papers, complex tables, numbered equations/Greek symbols, sub/superscript chemical formulas and citation links, section hierarchies, footnotes, references, or scanned/defective PDFs) with verifiable `[[p.N]]` page anchors and honest uncertainty reporting.
+
+## When NOT to Use
+
+Do **NOT** trigger this skill when:
+- The task only asks for academic language polishing, translation without PDF structural parsing, or bibliography formatting from `.bib`/`.ris` inputs without PDF extraction (use the corresponding reading/writing skill instead).
+- The task asks to interpret scientific results visually from raw plots/micrographs beyond structural caption/table extraction, or to crack/bypass encrypted PDFs without a user-supplied password.
 
 ## Runtime Contract & Budget Discipline
 
@@ -23,7 +29,7 @@ Use this skill whenever a task requires extracting, structuring, or auditing sci
 ### Step 1: Inspect Input Contract & Probe Available PDF/OCR Tools
 Read `/input/case.json` and `task.md` directly. Locate the target PDF path(s) and check `output_contract`. Then run:
 ```bash
-python3 /skills/weekly-skill/scripts/inspect_pdf.py \
+python3 -B /skills/weekly-skill/scripts/inspect_pdf.py \
   --case-json /input/case.json \
   --work-dir /app/work \
   --resources-yaml environment/resources.yaml
@@ -39,7 +45,7 @@ Review `/app/work/triage.json` to check:
 ### Step 2: Run Deterministic Extraction & Write Early Partial `result.json`
 Run:
 ```bash
-python3 /skills/weekly-skill/scripts/extract_pdf.py \
+python3 -B /skills/weekly-skill/scripts/extract_pdf.py \
   --case-json /input/case.json \
   --work-dir /app/work \
   --output-dir /app/output \
@@ -62,7 +68,7 @@ Inspect `/app/work/triage.json` and `/app/output/result.json`:
 ### Step 4: Independent Verification (`verify_result.py`)
 Always run the independent verifier after your final edit to `/app/output/result.json`:
 ```bash
-python3 /skills/weekly-skill/scripts/verify_result.py \
+python3 -B /skills/weekly-skill/scripts/verify_result.py \
   --case-json /input/case.json \
   --pages-json /app/work/pages.json \
   --result /app/output/result.json
@@ -73,8 +79,12 @@ The verifier checks:
 - Verbatim/normalized text hit rate for every extracted section excerpt, table caption/snippet, equation snippet, and figure caption against its claimed `[[p.N]]` source page.
 - Zero fabricated scores or ungrounded `page` references (`1 <= page <= total_pages`).
 
-### Step 5: Finalize & Update `change_records`
-Ensure `/app/output/result.json` has honest `status` (`completed` / `partial` / `failed`), complete `sources`, explicit `uncertainty` entries for any skipped/OCR/garbled pages, and `change_records` summarizing script runs and manual refinements.
+### Step 5: `output_contract` & Case Question Completion, Then Finalize Audit Metadata
+Before finishing, inspect `task.md` and every key declared in `/input/case.json`'s `output_contract`:
+- Do not leave any `output_contract` key as an empty placeholder or script stub if the PDF contains the answer; populate every declared field from `/app/work/pages.json`, `/app/work/full_anchored.md`, or rendered page PNGs with explicit `[[p.N]]` citations.
+- Never mark `status: "completed"` while any declared `output_contract` field is empty, `null`, or left as a script placeholder; if a required item is absent or unreadable in the PDF, record the exact reason and `[[p.N]]` scope in `uncertainty` and set `status: "partial"` (or `"failed"` if unreadable).
+- Also review `/app/output/parsed_document.md` alongside `/app/output/result.json`, ensure honest `status` (`completed` / `partial` / `failed`), complete `sources`, explicit `uncertainty` entries for any skipped/OCR/garbled pages, and `change_records` summarizing script runs and manual refinements.
+- If you modify `/app/output/result.json` after Step 4, re-run `verify_result.py` so every edit passes verification.
 
 ## Handling Edge Cases (Quick Reference)
 

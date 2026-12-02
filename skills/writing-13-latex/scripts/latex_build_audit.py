@@ -17,8 +17,9 @@ ENV_BEGIN_RE = re.compile(r"\\begin\{([^}]+)\}")
 ENV_END_RE = re.compile(r"\\end\{([^}]+)\}")
 LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
 REF_RE = re.compile(r"\\(?:eq|page|auto|c|C)?ref\{([^}]+)\}")
-CITE_RE = re.compile(r"\\cite[pt]?\*?\{([^}]+)\}")
+CITE_RE = re.compile(r"\\(?:cite(?:[pt]|alp|alt|author|year|num)?|autocite|parencite|textcite)\*?(?:\[[^\]]*\]){0,2}\{([^}]+)\}")
 BIB_KEY_RE = re.compile(r"@\w+\s*\{\s*([^,\s]+)\s*,")
+BIBITEM_RE = re.compile(r"\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}")
 USEPKG_RE = re.compile(r"\\usepackage(?:\[[^\]]*\])?\{([^}]+)\}")
 DOCCLASS_RE = re.compile(r"\\documentclass")
 INPUT_RE = re.compile(r"\\(?:input|include)\{([^}]+)\}")
@@ -64,12 +65,22 @@ STANDARD_CLS = {
 }
 
 
+def _strip_comments(text: str) -> str:
+    return "\n".join(re.sub(r"(?<!\\)%.*$", "", ln) for ln in text.splitlines())
+
+
+def _append_unique(items: list[str], value: str) -> None:
+    if value and value not in items:
+        items.append(value)
+
+
 def static_audit(tex_files: list[Path], bib_files: list[Path]) -> dict[str, Any]:
     labels: set[str] = set()
     duplicate_labels: list[str] = []
     refs: set[str] = set()
     cites: set[str] = set()
     bib_keys: set[str] = set()
+    bibitem_found = False
     env_issues: list[str] = []
     pkg_issues: list[str] = []
     all_pkgs: set[str] = set()
@@ -77,10 +88,10 @@ def static_audit(tex_files: list[Path], bib_files: list[Path]) -> dict[str, Any]
     missing_class_files: list[str] = []
     main_tex: Path | None = None
     for tf in tex_files:
-        txt0 = tf.read_text(encoding="utf-8", errors="replace")
-        if DOCCLASS_RE.search(txt0):
+        clean0 = _strip_comments(tf.read_text(encoding="utf-8", errors="replace"))
+        if DOCCLASS_RE.search(clean0):
             main_tex = tf
-            cm = DOCCLASS_NAME_RE.search(txt0)
+            cm = DOCCLASS_NAME_RE.search(clean0)
             if cm:
                 cls_name = cm.group(1).strip()
                 if cls_name not in STANDARD_CLS and not (tf.parent / f"{cls_name}.cls").is_file():
@@ -99,8 +110,7 @@ def static_audit(tex_files: list[Path], bib_files: list[Path]) -> dict[str, Any]
 
     for tf in ordered_tex:
         txt = tf.read_text(encoding="utf-8", errors="replace")
-        # Strip % comments
-        clean = "\n".join(re.sub(r"(?<!\\)%.*$", "", ln) for ln in txt.splitlines())
+        clean = _strip_comments(txt)
         if "\\resizebox" in clean:
             pkg_issues.append(f"{tf.name}: uses \\resizebox (consider booktabs/tabularx instead of brute scaling)")
 
@@ -117,6 +127,11 @@ def static_audit(tex_files: list[Path], bib_files: list[Path]) -> dict[str, Any]
             refs.update(x.strip() for x in rgrp.split(",") if x.strip())
         for cgrp in CITE_RE.findall(clean):
             cites.update(x.strip() for x in cgrp.split(",") if x.strip())
+        for bitem in BIBITEM_RE.findall(clean):
+            bkey = bitem.strip()
+            if bkey:
+                bib_keys.add(bkey)
+                bibitem_found = True
 
         # Check balanced environments per file
         stack: list[str] = []
@@ -148,7 +163,7 @@ def static_audit(tex_files: list[Path], bib_files: list[Path]) -> dict[str, Any]
                 pkg_issues.append(f"{tf.name}: packages loaded after hyperref: {late_pkgs}")
 
     full_clean = "\n".join(
-        "\n".join(re.sub(r"(?<!\\)%.*$", "", ln) for ln in tf.read_text(encoding="utf-8", errors="replace").splitlines())
+        _strip_comments(tf.read_text(encoding="utf-8", errors="replace"))
         for tf in ordered_tex
     )
     if "\\multirow" in full_clean and "multirow" not in all_pkgs:
@@ -157,7 +172,8 @@ def static_audit(tex_files: list[Path], bib_files: list[Path]) -> dict[str, Any]
         pkg_issues.append("Uses \\toprule without \\usepackage{booktabs}")
 
     unresolved_refs = sorted(refs - labels)
-    unresolved_cites = sorted(cites - bib_keys) if bib_files else []
+    has_bib_sources = bool(bib_files or bibitem_found)
+    unresolved_cites = sorted(cites - bib_keys) if has_bib_sources else []
 
     return {
         "main_tex": str(main_tex) if main_tex else (str(tex_files[0]) if tex_files else None),
@@ -185,22 +201,34 @@ def parse_tex_log(log_text: str) -> dict[str, Any]:
     undefined_refs: list[str] = []
     overfull_hboxes: list[str] = []
     cascade_warnings: list[str] = []
-    for ln in log_text.splitlines():
+    lines = log_text.splitlines()
+    for idx, ln in enumerate(lines):
         s = ln.strip()
-        if "LaTeX Error: File `" in s and "not found" in s:
-            missing_files.append(s)
-            root_errors.append(s)
+        if not s:
+            continue
+        if "LaTeX Error: File " in s and "not found" in s:
+            _append_unique(missing_files, s)
+            _append_unique(root_errors, s)
         elif "Font " in s and ("not loadable" in s or "cannot be found" in s):
-            missing_fonts.append(s)
-            root_errors.append(s)
-        elif s.startswith("!") or s.startswith("error:"):
-            root_errors.append(s)
-        elif ("Reference `" in s or "Citation `" in s) and "undefined" in s:
-            undefined_refs.append(s)
-            cascade_warnings.append(s)
+            _append_unique(missing_fonts, s)
+            _append_unique(root_errors, s)
+        elif s.startswith("!"):
+            msg = s
+            for offset in range(1, 4):
+                if idx + offset < len(lines):
+                    nxt = lines[idx + offset].strip()
+                    if re.match(r"^l\.\d+\b", nxt):
+                        msg = f"{s} ({nxt})"
+                        break
+            _append_unique(root_errors, msg)
+        elif s.startswith("error:"):
+            _append_unique(root_errors, s)
+        elif ("Reference `" in s or "Reference '" in s or "Citation `" in s or "Citation '" in s) and "undefined" in s:
+            _append_unique(undefined_refs, s)
+            _append_unique(cascade_warnings, s)
         elif "Overfull \\hbox" in s:
-            overfull_hboxes.append(s)
-            cascade_warnings.append(s)
+            _append_unique(overfull_hboxes, s)
+            _append_unique(cascade_warnings, s)
     return {
         "root_cause_errors": root_errors[:25],
         "missing_files": missing_files[:15],
@@ -209,6 +237,24 @@ def parse_tex_log(log_text: str) -> dict[str, Any]:
         "overfull_hboxes": overfull_hboxes[:25],
         "warnings": cascade_warnings[:25],
     }
+
+
+def _copy_project_tree(src_root: Path, build_dir: Path, work_dir: Path, output_dir: Path) -> None:
+    allowed_exts = {".tex", ".bib", ".cls", ".sty", ".bst", ".png", ".jpg", ".jpeg", ".pdf", ".eps", ".svg"}
+    src_resolved = src_root.resolve()
+    build_resolved = build_dir.resolve()
+    work_resolved = work_dir.resolve()
+    output_resolved = output_dir.resolve()
+    for item in src_resolved.rglob("*"):
+        if not item.is_file() or item.suffix.lower() not in allowed_exts:
+            continue
+        ri = item.resolve()
+        if any(p == ri or p in ri.parents for p in (build_resolved, work_resolved, output_resolved)):
+            continue
+        rel = ri.relative_to(src_resolved)
+        dst = build_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, dst)
 
 
 def run_build(main_tex: Path, work_dir: Path, output_dir: Path, tools: dict[str, str | None], uses_bib: bool) -> dict[str, Any]:
@@ -232,15 +278,26 @@ def run_build(main_tex: Path, work_dir: Path, output_dir: Path, tools: dict[str,
 
     build_dir = work_dir / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
-    for item in main_tex.parent.iterdir():
-        if item.is_file() and item.suffix.lower() in (".tex", ".bib", ".cls", ".sty", ".bst", ".png", ".jpg", ".pdf"):
-            shutil.copy2(item, build_dir / item.name)
+    _copy_project_tree(main_tex.parent, build_dir, work_dir, output_dir)
 
     target_name = main_tex.name
+    rc = 1
     try:
         if engine == "tectonic":
-            proc = subprocess.run(["tectonic", target_name], cwd=str(build_dir), capture_output=True, text=True, check=False, timeout=120)
-            log_txt = proc.stdout + "\n" + proc.stderr
+            proc = subprocess.run(
+                ["tectonic", "--color=never", "--keep-logs", target_name],
+                cwd=str(build_dir),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            rc = proc.returncode
+            log_parts = [proc.stdout, proc.stderr]
+            log_file = build_dir / f"{main_tex.stem}.log"
+            if log_file.is_file():
+                log_parts.append(log_file.read_text(encoding="utf-8", errors="replace"))
+            log_txt = "\n".join(log_parts)
         else:
             cmd = [engine, "-interaction=nonstopmode", "-halt-on-error", target_name]
             p1 = subprocess.run(cmd, cwd=str(build_dir), capture_output=True, text=True, check=False, timeout=60)
@@ -248,12 +305,16 @@ def run_build(main_tex: Path, work_dir: Path, output_dir: Path, tools: dict[str,
                 subprocess.run(["bibtex", main_tex.stem], cwd=str(build_dir), capture_output=True, text=True, check=False, timeout=30)
             subprocess.run(cmd, cwd=str(build_dir), capture_output=True, text=True, check=False, timeout=60)
             p3 = subprocess.run(cmd, cwd=str(build_dir), capture_output=True, text=True, check=False, timeout=60)
+            rc = p3.returncode
             log_file = build_dir / f"{main_tex.stem}.log"
             log_txt = log_file.read_text(encoding="utf-8", errors="replace") if log_file.is_file() else (p1.stdout + "\n" + p3.stdout)
     except subprocess.TimeoutExpired as exc:
         log_txt = f"! Compilation timed out using {engine} after timeout ({exc})."
 
     parsed_log = parse_tex_log(log_txt)
+    if rc != 0 and not parsed_log["root_cause_errors"]:
+        _append_unique(parsed_log["root_cause_errors"], f"error: {engine} exited with code {rc}")
+
     built_pdf = build_dir / f"{main_tex.stem}.pdf"
     previews: list[str] = []
     out_pdf = None
@@ -267,7 +328,7 @@ def run_build(main_tex: Path, work_dir: Path, output_dir: Path, tools: dict[str,
             previews = [str(p.relative_to(output_dir)) for p in sorted(prev_dir.glob("*.png"))]
 
     return {
-        "compiled": bool(out_pdf and not parsed_log["root_cause_errors"]),
+        "compiled": bool(rc == 0 and out_pdf and not parsed_log["root_cause_errors"]),
         "engine": engine,
         "pdf_path": str(out_pdf.relative_to(output_dir)) if out_pdf else None,
         "preview_pngs": previews,
@@ -325,6 +386,16 @@ def main() -> int:
                 "detail": build_res.get("reason") or f"Root errors: {build_res.get('root_cause_errors')}",
             }
         )
+    if static["missing_class_files"]:
+        uncertainty.append({"issue": "missing_class_files", "files": static["missing_class_files"]})
+    if static["missing_inputs"]:
+        uncertainty.append({"issue": "missing_inputs", "details": static["missing_inputs"]})
+    if static["env_issues"]:
+        uncertainty.append({"issue": "env_issues", "details": static["env_issues"]})
+    if static["duplicate_labels"]:
+        uncertainty.append({"issue": "duplicate_labels", "keys": static["duplicate_labels"]})
+    if static["math_issues"]:
+        uncertainty.append({"issue": "math_issues", "details": static["math_issues"]})
     if static["unresolved_refs"]:
         uncertainty.append({"issue": "unresolved_refs", "keys": static["unresolved_refs"]})
     if static["unresolved_cites"]:
@@ -337,19 +408,31 @@ def main() -> int:
             result[k] = {} if isinstance(v, dict) else ([] if isinstance(v, list) else "")
 
     result["case_id"] = case_data.get("case_id", result.get("case_id", ""))
-    has_static_err = bool(static["env_issues"] or static["unresolved_refs"] or static["unresolved_cites"])
-    result["status"] = "completed" if (build_res["compiled"] and not has_static_err) else ("partial" if not has_static_err else "partial")
+    has_static_err = bool(
+        static["env_issues"]
+        or static["missing_inputs"]
+        or static["duplicate_labels"]
+        or static["math_issues"]
+        or static["unresolved_refs"]
+        or static["unresolved_cites"]
+    )
+    result["status"] = "completed" if (build_res["compiled"] and not has_static_err) else "partial"
     result["sources"] = [{"path": str(p)} for p in tex_files + bib_files]
     result["static_audit"] = static
     result["build_result"] = build_res
-    result["build_instructions"] = {
-        "recommended_engine": build_res.get("engine") or "pdflatex",
-        "commands": [
-            f"{build_res.get('engine') or 'pdflatex'} {main_tex.name}",
+    rec_engine = build_res.get("engine") or "pdflatex"
+    if rec_engine == "tectonic":
+        commands = [f"tectonic {main_tex.name}"]
+    else:
+        commands = [
+            f"{rec_engine} {main_tex.name}",
             f"bibtex {main_tex.stem}" if bib_files else "# no bibtex pass needed",
-            f"{build_res.get('engine') or 'pdflatex'} {main_tex.name}",
-            f"{build_res.get('engine') or 'pdflatex'} {main_tex.name}",
-        ],
+            f"{rec_engine} {main_tex.name}",
+            f"{rec_engine} {main_tex.name}",
+        ]
+    result["build_instructions"] = {
+        "recommended_engine": rec_engine,
+        "commands": commands,
     }
     result["uncertainty"] = uncertainty
     result["change_records"] = [

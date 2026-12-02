@@ -25,9 +25,12 @@ The extractor reads `/input/case.json`, copies `case_id`, initializes every key 
 - `uncertainty` (`list[object]`): Explicit list of unreadable pages, OCR-derived pages, heuristic table extractions, or column-order warnings (`page`, `issue`, `detail`, `severity`).
 - `change_records` (`list[object]`): Chronological log of automated script runs and manual refinements (`step`, `action`, `timestamp_utc`, `summary`).
 - `document` (`object`): `title`, `authors_affiliations`, `abstract`, `page_count`, `layout_type` (`single_column` / `two_column` / `mixed` / `unknown`), `headers_footers`.
-- `sections` (`list[object]`): Hierarchical section headings (`id`, `heading`, `level`, `page_start`, `page_end`, `text_preview`, `paragraph_count`).
-- `tables` (`list[object]`): Extracted tables (`id`, `caption`, `page`, `source_method`, `headers`, `rows`, `notes`).
-- `equations` (`list[object]`): Numbered equations and special-symbol lines (`id`, `label`, `page`, `text`, `has_greek_or_math_symbols`).
-- `figures` (`list[object]`): Detected figure captions (`id`, `label`, `page`, `caption`).
-- `references` (`list[object]`): Reference entries detected in the bibliography section (`index`, `page`, `text`).
+- `sections` (`list[object]`): Hierarchical section headings (`id`, `heading`, `level`, `page_start`, `page_end`, `text_preview`, `paragraph_count`). Wrapped 2-line ALL-CAPS headings are merged automatically.
+- `tables` (`list[object]`): Extracted tables (`id`, `caption`, `page`, `source_method`, `headers`, `rows`, `notes`, optional `header_uncertain`). Degenerate vector-figure boxes are filtered out.
+- `equations` (`list[object]`): Numbered equations and special-symbol lines (`id`, `label`, `page`, `text`, `has_greek_or_math_symbols`) preserving `^{...}` / `_{...}` sub/superscript markup from PDF span geometry.
+- `figures` (`list[object]`): Detected multi-line figure captions (`id`, `label`, `page`, `caption`).
+- `footnotes` (`list[object]`): Column-bottom / rule-delimited / marker-anchored footnotes (`page`, optional `marker`, `text`).
+- `annotation_links` (`list[object]`): Explicit mappings from author or inline superscript markers (`^{1, a)}`, `^{15}`) to matching `authors_affiliations`, `footnotes`, or `references` targets (`kind`, `marker`, `anchor_text`, `target_type`, `target_text`, `page`).
+- `references` (`list[object]`): Reference entries detected in explicit or unheaded bibliography sections (`index`, `page`, `text`).
 - `page_index` (`list[object]`): Per-page triage classification, char count, column mode, and extraction source.
+- Text normalization note: span-level superscripts and subscripts detected via PDF font size and baseline `origin_y` are emitted as `^{...}` and `_{...}` (e.g., `Bi_{2}Te_{3}`, `ARPES.^{15}`).

@@ -214,7 +214,8 @@ def run_pdfinfo(pdf_path: Path) -> dict[str, Any]:
 
 
 def normalize_for_match(text: str) -> str:
-    """Normalize whitespace and soft hyphens for verbatim/near-verbatim anchor verification."""
+    """Normalize whitespace, sub/superscript markers, and soft hyphens for anchor verification."""
     text = text.replace("-\n", "")
+    text = re.sub(r"[\^_]\{([^}]*)\}", r"\1", text)
     text = re.sub(r"\s+", " ", text)
     return text.strip().lower()

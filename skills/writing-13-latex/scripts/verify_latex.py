@@ -18,6 +18,15 @@ def verify_latex(case_path: Path, audit_path: Path, result_path: Path) -> dict[s
         return {"ok": False, "errors": [f"Missing result.json: {result_path}"], "warnings": []}
 
     res = json.loads(result_path.read_text(encoding="utf-8"))
+    if audit_path.is_file():
+        audit_data = json.loads(audit_path.read_text(encoding="utf-8"))
+        audit_compiled = bool(audit_data.get("build_result", {}).get("compiled"))
+        res_compiled = bool(res.get("build_result", {}).get("compiled"))
+        if audit_compiled != res_compiled:
+            errors.append(
+                f"Audit/result compile mismatch: audit compiled={audit_compiled}, result compiled={res_compiled}."
+            )
+
     if case_path.is_file():
         cd = json.loads(case_path.read_text(encoding="utf-8"))
         if cd.get("case_id") and res.get("case_id") != cd["case_id"]:
@@ -51,10 +60,22 @@ def verify_latex(case_path: Path, audit_path: Path, result_path: Path) -> dict[s
     if static.get("pkg_issues"):
         warnings.append(f"Package ordering warnings: {static['pkg_issues']}")
 
-    if build.get("compiled") and not build.get("pdf_path"):
-        errors.append("Inconsistent build_result: compiled=True but pdf_path is null.")
-    if not build.get("compiled"):
+    if build.get("compiled"):
+        pdf_rel = build.get("pdf_path")
+        if not pdf_rel:
+            errors.append("Inconsistent build_result: compiled=True but pdf_path is null.")
+        elif not (result_path.parent / pdf_rel).is_file():
+            errors.append(f"Inconsistent build_result: compiled=True but PDF missing at {pdf_rel}.")
+        if build.get("root_cause_errors"):
+            errors.append("Inconsistent build_result: compiled=True despite non-empty root_cause_errors.")
+    else:
+        if res.get("status") == "completed":
+            errors.append("Inconsistent status: status='completed' requires compiled=True.")
         warnings.append("PDF was not compiled (compiler missing or build errors present); verify status='partial'.")
+
+    build_instr = res.get("build_instructions")
+    if not isinstance(build_instr, dict) or not build_instr.get("commands"):
+        errors.append("Missing or empty build_instructions.commands.")
 
     return {
         "ok": len(errors) == 0,

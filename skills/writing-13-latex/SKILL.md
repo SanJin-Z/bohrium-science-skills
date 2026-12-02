@@ -7,6 +7,15 @@ description: LaTeX authoring, static structural/citation/math auditing, multi-pa
 
 Produce clean, template-compliant, compilable `.tex` + `.bib` projects with balanced environments, converged `\cite`/`\ref` cross-references, cascade-free error diagnosis, and rendered PDF/PNG verification when a TeX engine is available.
 
+## When to Use
+
+Use this skill whenever authoring, auditing, debugging, or compiling modular LaTeX (`.tex`/`.bib`/`.cls`/`.sty`) manuscripts and rendering preview PNGs.
+
+## When NOT to Use
+
+Do **NOT** trigger this skill when:
+- The task only asks for plain-text language polishing (`writing-02`), reference deduplication without TeX build verification (`writing-04`), or PDF-to-JSON parsing (`reading-01`).
+
 ## Runtime Contract & Budget Discipline
 
 - **Inputs:** `/input/case.json`, `task.md`, and `.tex`/`.bib`/`.cls`/`.sty` files under `/input/`.
@@ -24,7 +33,7 @@ python3 /skills/weekly-skill/scripts/latex_build_audit.py \
   --work-dir /app/work \
   --output-dir /app/output
 ```
-Probes `latexmk`, `pdflatex`, `xelatex`, `lualatex`, `bibtex`, `biber`, `chktex`, `pdftoppm`, and `pdfinfo`. Performs static checks (balanced `\begin`/`\end`, `hyperref` load order, `\ref` vs `\label`, `\cite` vs `.bib`, wide tables/floats) and runs multi-pass compilation + PNG preview rendering when available.
+Probes `latexmk`, `pdflatex`, `xelatex`, `lualatex`, `tectonic`, `bibtex`, `biber`, `chktex`, `pdftoppm`, and `pdfinfo`. Performs static checks (balanced `\begin`/`\end`, `hyperref` load order, `\ref` vs `\label`, `\cite` vs `.bib`/`\bibitem`, wide tables/floats) and runs multi-pass compilation + PNG preview rendering when available.
 
 ### Step 2: Fix Root-Cause Errors (Not Cascade Symptoms)
 Review `root_cause_errors` in `/app/work/latex_audit.json`:
@@ -42,8 +51,13 @@ python3 /skills/weekly-skill/scripts/verify_latex.py \
 ```
 Confirms balanced environments, 0 unresolved `\cite`/`\ref` keys, consistent compile status, and reproducible build recipe.
 
-### Step 5: Finalize Build Instructions & Audit Metadata
-Ensure `build_instructions` specifies exact engine (`pdflatex`/`xelatex`), pass sequence (`pdflatex -> bibtex -> pdflatex -> pdflatex`), and required packages.
+### Step 5: `output_contract` & Case Question Completion, Then Build Instructions & Audit Metadata
+Inspect `task.md` and every key in `/input/case.json`'s `output_contract`; ensure every declared key, `.tex`/`.bib` artifact, and `build_instructions` field (exact engine, pass sequence, required packages) is complete and verified via `verify_latex.py` after final edits.
+
+## Dependencies, Scope & Limitations
+
+- **Baseline runtime:** Python 3.9+ standard library; uses `tectonic` / `pdflatex` / `xelatex` / `lualatex`, `bibtex`, `chktex`, `pdftoppm`, and `pdfinfo` when present in the container.
+- **Limits:** If no TeX compiler is installed, reports static audit findings honestly with `compiled: false` without fabricating compilation success.
 
 ## References
 - [references/schema_dict.md](references/schema_dict.md)

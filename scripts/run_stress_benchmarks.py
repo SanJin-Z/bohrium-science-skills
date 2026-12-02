@@ -66,9 +66,42 @@ def stress_r01() -> list[dict[str, Any]]:
         title_ok = title_sub.lower() in title.lower()
         extra_ok = True
         if tag == "r01_quant_phys":
-            extra_ok = len(res.get("sections", [])) >= 4
+            abs_qp = res.get("document", {}).get("abstract", "")
+            fn_qp = res.get("footnotes", [])
+            extra_ok = (
+                len(res.get("sections", [])) >= 4
+                and "phase transition. Here we identify" in abs_qp
+                and len(res.get("references", [])) >= 20
+                and not any("[1] Christian" in str(f.get("text", "")) for f in fn_qp)
+            )
         elif tag == "r01_mat_bi2te3":
-            extra_ok = bool(res.get("document", {}).get("authors_affiliations"))
+            affs_b = " ".join(res.get("document", {}).get("authors_affiliations", []))
+            fig7 = [f for f in res.get("figures", []) if f.get("id") == "FIG_007"]
+            fn_b = res.get("footnotes", [])
+            extra_ok = (
+                "Leonarde N. Rodrigues" in affs_b
+                and "Bi_{2}Te_{3}" in title
+                and bool(fig7) and len(fig7[0].get("caption", "")) >= 40
+                and not any("Sample Description" in str(f.get("text", "")) for f in fn_b)
+                and len(res.get("annotation_links", [])) >= 10
+            )
+        elif tag == "r01_zh_twocol":
+            abs_zh = res.get("document", {}).get("abstract", "")
+            aff_zh = res.get("document", {}).get("authors_affiliations", [])
+            sec_h_zh = [s.get("heading", "") for s in res.get("sections", [])]
+            extra_ok = (
+                len(abs_zh) >= 80 and "神性世界观" in abs_zh
+                and any("韩彩英" in a for a in aff_zh)
+                and not any("第32" in a or "Vol" in a for a in aff_zh)
+                and any("一" in h for h in sec_h_zh)
+                and not any("2015 年12 月" in h or "13 世纪" in h for h in sec_h_zh)
+            )
+        elif tag == "r01_ocr_2up":
+            abs_o = res.get("document", {}).get("abstract", "")
+            pg0_o = json.loads((wrk / "pages.json").read_text(encoding="utf-8")).get("pages", [{}])[0].get("text", "")
+            extra_ok = len(abs_o) >= 400 and "VICTOR CASTON" in pg0_o
+        elif tag == "r01_bio_rna":
+            extra_ok = len(res.get("document", {}).get("abstract", "")) >= 400
         cases.append({"case": tag, "ok": rc1 == 0 and rc2 == 0 and rc3 == 0 and title_ok and extra_ok, "detail": {"title": title[:65], "title_ok": title_ok, "pages": res.get("document", {}).get("page_count"), "sections": len(res.get("sections", [])), "tables": len(res.get("tables", [])), "eqs": len(res.get("equations", [])), "affils": len(res.get("document", {}).get("authors_affiliations", [])), "footnotes": len(res.get("footnotes", []))}})
 
     # Torture 1: true_image_only_scan.pdf (0 embedded chars)
@@ -134,13 +167,72 @@ def stress_r01() -> list[dict[str, Any]]:
 def stress_r03() -> list[dict[str, Any]]:
     sk = SKILLS / "reading-03-translation" / "scripts"
     out_cases = []
-    for tag, pdf in [("r03_quant_phys", BM / "arxiv_2611_34916" / "paper.pdf"), ("r03_mat_bi2te3", BM / "arxiv_2611_34847" / "paper.pdf")]:
+    for tag, pdf in [
+        ("r03_quant_phys", BM / "arxiv_2611_34916" / "paper.pdf"),
+        ("r03_mat_bi2te3", BM / "arxiv_2611_34847" / "paper.pdf"),
+        ("r03_zh_twocol", BM / "local_zh_twocol.pdf"),
+    ]:
         inp, wrk, out = prep(tag)
         wjson(inp / "case.json", {"case_id": tag, "pdf_path": str(pdf)})
         rc1, _ = run_py(sk / "segment_and_glossary.py", ["--case-json", str(inp / "case.json"), "--work-dir", str(wrk), "--output-dir", str(out)])
         rc2, _ = run_py(sk / "verify_translation.py", ["--case-json", str(inp / "case.json"), "--segments-json", str(wrk / "segments.json"), "--glossary", str(wrk / "glossary_draft.json"), "--result", str(out / "result.json")])
         segs = json.loads((wrk / "segments.json").read_text(encoding="utf-8"))
-        out_cases.append({"case": tag, "ok": rc1 == 0 and rc2 == 0 and len(segs) >= 10, "detail": {"segs": len(segs)}})
+        gloss = json.loads((wrk / "glossary_draft.json").read_text(encoding="utf-8"))
+        extra_ok = True
+        if tag == "r03_mat_bi2te3":
+            extra_ok = (
+                len(gloss) >= 5
+                and any("PARAMETRIZATION" in s["source_text"] for s in segs if s.get("is_heading"))
+                and any(s.get("is_reference") for s in segs)
+                and any(s["invariants"]["citations"] for s in segs)
+            )
+        elif tag == "r03_quant_phys":
+            g_terms = {g["term"] for g in gloss} | {g["acronym"] for g in gloss if g["acronym"]}
+            extra_ok = (
+                "CRSS" in g_terms
+                and not ({"Klaus Molmer", "Anjun Chu", "New Journal", "Science Advances"} & g_terms)
+                and any("^{−2/3}" in s["source_text"] for s in segs)
+                and any("CRSS and physical realizations" in s["section"] for s in segs)
+            )
+        elif tag == "r03_zh_twocol":
+            zh_hdgs = " ".join(s["source_text"] for s in segs if s.get("is_heading"))
+            g_terms = {g["term"] for g in gloss}
+            extra_ok = (
+                12 <= len(segs) <= 100
+                and len(gloss) >= 4
+                and "理性世界观" in g_terms
+                and "一" in zh_hdgs and "二" in zh_hdgs
+                and "2015 年12 月" not in zh_hdgs and "13 世纪" not in zh_hdgs
+            )
+        out_cases.append({"case": tag, "ok": rc1 == 0 and rc2 == 0 and len(segs) >= 10 and extra_ok, "detail": {"segs": len(segs), "gloss": len(gloss), "refs": sum(1 for s in segs if s.get("is_reference")), "extra_ok": extra_ok}})
+
+    # Clean EN sub/sup equivalence (Bi_{2}Te_{3} -> Bi₂Te₃, ^{1,2} -> [1,2]) + ZH glossary strict enforcement
+    inp_s, wrk_s, out_s = prep("r03_subsup_and_zh_strict_verify")
+    wjson(inp_s / "case.json", {"case_id": "r03_sz"})
+    segs_sz = [
+        {"seg_id": "SEG_1", "page": 1, "section": "Intro", "source_text": "We measure Bi_{2}Te_{3} thin films at 300 K^{1,2}."},
+        {"seg_id": "SEG_2", "page": 1, "section": "Abstract", "source_text": "理性世界观促进了近代科学兴起。"},
+    ]
+    gloss_sz = [
+        {"term": "Bi2Te3", "acronym": "", "target_term": "Bi₂Te₃", "locked": True},
+        {"term": "理性世界观", "acronym": "", "target_term": "rational worldview", "locked": True},
+    ]
+    wjson(wrk_s / "segs.json", segs_sz)
+    wjson(wrk_s / "gloss.json", gloss_sz)
+    wjson(out_s / "good.json", {
+        "case_id": "r03_sz", "status": "completed", "sources": [{"path": "demo"}], "uncertainty": [], "change_records": [{"step": "tr"}],
+        "glossary": gloss_sz,
+        "bilingual_pairs": [
+            {"seg_id": "SEG_1", "page": 1, "section": "Intro", "source_text": segs_sz[0]["source_text"], "target_text": "我们在 300 K 下测量了 Bi₂Te₃ 薄膜[1,2]。"},
+            {"seg_id": "SEG_2", "page": 1, "section": "Abstract", "source_text": segs_sz[1]["source_text"], "target_text": "The rational worldview promoted the rise of modern science."},
+        ],
+    })
+    rc_good, out_good = run_py(sk / "verify_translation.py", ["--case-json", str(inp_s / "case.json"), "--segments-json", str(wrk_s / "segs.json"), "--glossary", str(wrk_s / "gloss.json"), "--result", str(out_s / "good.json"), "--strict"])
+    bad_zh = json.loads((out_s / "good.json").read_text(encoding="utf-8"))
+    bad_zh["bilingual_pairs"][1]["target_text"] = "The rationalist outlook promoted the rise of modern science."
+    wjson(out_s / "bad_zh.json", bad_zh)
+    rc_bad_zh, out_bad_zh = run_py(sk / "verify_translation.py", ["--case-json", str(inp_s / "case.json"), "--segments-json", str(wrk_s / "segs.json"), "--glossary", str(wrk_s / "gloss.json"), "--result", str(out_s / "bad_zh.json"), "--strict"])
+    out_cases.append({"case": "r03_subsup_and_zh_strict_verify", "ok": rc_good == 0 and rc_bad_zh != 0, "detail": {"rc_good": rc_good, "rc_bad_zh": rc_bad_zh}})
 
     # Adversarial: dropped scientific notation 1.2e-5, dropped Bi2Te3, dropped multi-cite, flipped negation, glossary drift
     inp, wrk, out = prep("r03_adv_hard")
@@ -217,6 +309,32 @@ def stress_r10() -> list[dict[str, Any]]:
         elif tag == "r10_mat_bi2te3":
             extra_ok = kp_n >= 3 and has_trans
         out_cases.append({"case": tag, "ok": rc1 == 0 and rc2 == 0 and extra_ok, "detail": {"sections": sec_n, "kps": kp_n, "has_transition": has_trans, "verify_tail": out2[-100:]}})
+
+    # Single fabricated KP quote must fail verify_notes.py even if hit rate >= 0.85
+    inp_f, wrk_f, out_f = prep("r10_single_fake_kp")
+    (inp_f / "note_src.txt").write_text(
+        "Section 1. We demonstrate that Bi2Te3 film improves thermoelectric conductivity by 42%.\n"
+        "We also observe that annealing achieves stable carrier density across samples.\n"
+        "Results indicate that thin films yield consistent ohmic behavior.\n",
+        encoding="utf-8",
+    )
+    wjson(inp_f / "case.json", {"case_id": "r10_fk", "text_path": "note_src.txt"})
+    run_py(sk / "structure_paper.py", ["--case-json", str(inp_f / "case.json"), "--work-dir", str(wrk_f), "--output-dir", str(out_f)])
+    res_fk = json.loads((out_f / "result.json").read_text(encoding="utf-8"))
+    while len(res_fk.get("knowledge_points", [])) < 7:
+        res_fk.setdefault("knowledge_points", []).append({
+            "kp_id": f"KP_X_{len(res_fk.get('knowledge_points', []))}",
+            "concept_or_claim": "Annealing achieves stable carrier density",
+            "section": "Opening",
+            "page": 1,
+            "evidence_quote": "We also observe that annealing achieves stable carrier density across samples.",
+            "evidence_grade": "E1_explicit",
+            "verification_mode": "machine_verifiable",
+        })
+    res_fk["knowledge_points"][0]["evidence_quote"] = "Totally fabricated sentence absent from every page."
+    wjson(out_f / "bad_single.json", res_fk)
+    rc_fk, out_fk = run_py(sk / "verify_notes.py", ["--case-json", str(inp_f / "case.json"), "--pages-json", str(wrk_f / "pages.json"), "--result", str(out_f / "bad_single.json")])
+    out_cases.append({"case": "r10_single_fabricated_quote_blocked", "ok": rc_fk != 0 and "Ungrounded knowledge_point quote" in out_fk, "detail": {"rc": rc_fk}})
     return out_cases
 
 
@@ -230,7 +348,9 @@ def stress_r14() -> list[dict[str, Any]]:
         rc2, _ = run_py(sk / "verify_nanopub.py", ["--case-json", str(inp / "case.json"), "--pages-json", str(wrk / "source_pages.json"), "--jsonld", str(out / "nanopubs.jsonld"), "--result", str(out / "result.json")])
         trig_ok = (out / "nanopubs.trig").is_file() and (out / "nanopubs.trig").stat().st_size > 50
         res = json.loads((out / "result.json").read_text(encoding="utf-8"))
-        out_cases.append({"case": tag, "ok": rc1 == 0 and rc2 == 0 and trig_ok and len(res.get("nanopubs", [])) >= 5, "detail": {"nanopubs": len(res.get("nanopubs", [])), "trig": trig_ok}})
+        nps = res.get("nanopubs", [])
+        no_weak_subj = not any(str(u.get("assertion", {}).get("subject", "")).strip().lower() in {"we", "our", "it", "they", "this", "these"} for u in nps)
+        out_cases.append({"case": tag, "ok": rc1 == 0 and rc2 == 0 and trig_ok and len(nps) >= 5 and no_weak_subj, "detail": {"nanopubs": len(nps), "trig": trig_ok, "no_weak_subj": no_weak_subj}})
 
     # Contrast split + condition extraction + secondary attribution
     inp, wrk, out = prep("r14_contrast_cond")
@@ -324,10 +444,27 @@ def stress_r15() -> list[dict[str, Any]]:
     q2_empty = any(q.get("query_id") == "Q2" and q.get("status") == "no_matching_relations_reported" for q in res_q.get("queries", []))
     ok_mat = ("material" in etypes) and ("researcher" in etypes) and bool(merge_conflicts) and q2_empty
 
+    # Single-mention cross-paper contradiction + Chinese KG auto-merge build
+    inp_s, wrk_s, out_s = prep("r15_zh_single_conflict")
+    (inp_s / "zh1.txt").write_text("《理性世界观》支持自然律。硅基催化提升产率。\n", encoding="utf-8")
+    (inp_s / "zh2.txt").write_text("《理性世界观》反驳自然律。硅基催化矛盾传统模型。\n", encoding="utf-8")
+    wjson(inp_s / "cs.json", {"case_id": "r15_zh", "files": ["zh1.txt", "zh2.txt"]})
+    rc_zs, _ = run_py(sk / "kg_engine.py", ["--mode", "build", "--case-json", str(inp_s / "cs.json"), "--work-dir", str(wrk_s), "--output-dir", str(out_s)])
+    rc_zv, _ = run_py(sk / "verify_kg.py", ["--case-json", str(inp_s / "cs.json"), "--pages-json", str(wrk_s / "source_pages.json"), "--kg", str(out_s / "knowledge_graph.json"), "--result", str(out_s / "result.json")])
+    kg_zs = json.loads((out_s / "knowledge_graph.json").read_text(encoding="utf-8"))
+    ok_zh_single = (
+        rc_zs == 0 and rc_zv == 0
+        and any("理性世界观" in n.get("label", "") for n in kg_zs.get("nodes", []))
+        and bool(kg_zs.get("edges"))
+        and bool(kg_zs.get("merge_log", {}).get("conflicts"))
+        and len(kg_zs.get("queries", [])) >= 3
+    )
+
     return [
         {"case": "r15_3paper_merge_alias_edges", "ok": ok_3, "detail": {"nodes": len(kg["nodes"]), "edges": len(kg["edges"]), "merge_log": kg.get("merge_log")}},
         {"case": "r15_homonym_protection", "ok": has_conflict, "detail": {"uncertainty": res_h.get("uncertainty")}},
         {"case": "r15_mat_researcher_conflict_empty_q", "ok": ok_mat, "detail": {"entity_types": sorted(etypes), "conflicts": merge_conflicts, "q2_empty": q2_empty}},
+        {"case": "r15_zh_single_mention_conflict_automerges", "ok": ok_zh_single, "detail": {"nodes": len(kg_zs.get("nodes", [])), "edges": len(kg_zs.get("edges", [])), "conflicts": kg_zs.get("merge_log", {}).get("conflicts", [])}},
     ]
 
 
@@ -458,7 +595,7 @@ def stress_w09() -> list[dict[str, Any]]:
     rc_mis, out_mis = run_py(sk / "verify_methods_exp.py", ["--case-json", str(inp / "case.json"), "--facts", str(wrk / "exp_facts.json"), "--result", str(out / "mis.json")])
     rep_mis = json.loads(out_mis) if out_mis.startswith("{") else {}
     mismatches = rep_mis.get("table_prose_mismatches", [])
-    ok_mis = rc_mis != 0 and any(m.get("parameter") == "batch_size" and m.get("table_value") == "32" and m.get("prose_value") == "64" for m in mismatches)
+    ok_mis = rc_mis != 0 and any(m.get("parameter") == "batch_size" and (m.get("table_value") == "32" or "32" in m.get("table_values", [])) and m.get("prose_value") == "64" for m in mismatches)
 
     return [
         {"case": "w09_cross_file_param_conflict", "ok": rc1 == 0 and has_conflict and has_questions, "detail": {"uncertainty": res.get("uncertainty"), "questions": len(res.get("author_follow_up_questions", []))}},
@@ -549,6 +686,17 @@ def stress_w13() -> list[dict[str, Any]]:
         and br_b.get("compiled") is False
     )
     out_cases.append({"case": "w13_live_broken_cls_and_log_parser", "ok": ok_log, "detail": {"missing_cls": miss_cls, "compiled": br_b.get("compiled"), "root_errors": br_b.get("root_cause_errors", [])[:3], "parsed_counts": {k: len(v) for k, v in parsed.items()}}})
+    # Nested sections/intro.tex project build verification
+    inp_n, wrk_n, out_n = prep("w13_nested_sections")
+    (inp_n / "sections").mkdir(parents=True, exist_ok=True)
+    (inp_n / "sections" / "intro.tex").write_text("\\section{Nested Intro}\\label{sec:n_intro}\nCompiled from nested subdirectory.\n", encoding="utf-8")
+    (inp_n / "main.tex").write_text("\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\nSee Section~\\ref{sec:n_intro}.\n\\end{document}\n", encoding="utf-8")
+    wjson(inp_n / "case.json", {"case_id": "w13_nested"})
+    rc_nl, _ = run_py(sk / "latex_build_audit.py", ["--case-json", str(inp_n / "case.json"), "--input-dir", str(inp_n), "--work-dir", str(wrk_n), "--output-dir", str(out_n)])
+    rc_nv, _ = run_py(sk / "verify_latex.py", ["--case-json", str(inp_n / "case.json"), "--audit", str(wrk_n / "latex_audit.json"), "--result", str(out_n / "result.json")])
+    res_n = json.loads((out_n / "result.json").read_text(encoding="utf-8"))
+    ok_nested = rc_nl == 0 and rc_nv == 0 and res_n.get("build_result", {}).get("compiled") is True
+    out_cases.append({"case": "w13_nested_sections_build", "ok": ok_nested, "detail": {"compiled": res_n.get("build_result", {}).get("compiled")}})
     return out_cases
 
 

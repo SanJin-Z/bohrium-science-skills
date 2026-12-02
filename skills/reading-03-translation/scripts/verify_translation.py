@@ -26,27 +26,47 @@ IUPAC_ELEMENTS = {
 }
 UNIT_TOKENS_EXCLUDED = {"GeV", "MeV", "keV", "eV", "THz", "GHz", "MHz", "kHz", "Hz", "MPa", "GPa", "kPa"}
 
+SUP_SUB_STRIP_RE = re.compile(r"[\^_]\{([^}]*)\}")
+SUB_SUP_TRANS = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹", "01234567890123456789")
+INLINE_SUP_CITE_RE = re.compile(
+    r"(?<=[A-Za-z0-9.,;\)])\^\{([1-9]\d*(?:\s*[,\-\u2013\u2014]\s*[1-9]\d*)+)\}|"
+    r"(?:(?<=[.,;\)])|(?<=[A-Za-z]{2}))\^\{([1-9]\d*)\}"
+)
+INLINE_SUP_NOTE_RE = re.compile(r"(?<=[A-Za-z0-9.,;\)])\^\{(?=[^}]*[a-z\)])([a-z0-9,\s\)]+)\}")
+
 NUM_RE = re.compile(r"(?<![A-Za-z0-9.])\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?[%％]?(?!\d)")
 SCI_TEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:×|\\times|\*)\s*10\s*\^\s*\{?\s*([+-]?\d+)\s*\}?")
 CITE_RE = re.compile(
     r"(\[\d+(?:\s*[-\u2013\u2014\u2212,]\s*\d+)*\]|"
+    r"(?<=[A-Za-z0-9.,;\)])\^\{([1-9]\d*(?:\s*[,\-\u2013\u2014]\s*[1-9]\d*)+)\}|"
+    r"(?:(?<=[.,;\)])|(?<=[A-Za-z]{2}))\^\{([1-9]\d*)\}|"
     r"\([A-Z][A-Za-z-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z-]+|\s+et\s+al\.)?,\s*\d{4}[a-z]?"
     r"(?:;\s*[A-Z][A-Za-z-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z-]+|\s+et\s+al\.)?,\s*\d{4}[a-z]?)*\))"
 )
 CHEM_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Z][a-z]?(?:\d+(?:(?<=0)\.\d+|\.\d+(?=[A-Z]))?)?){2,}(?![A-Za-z0-9])")
 CHEM_PART_RE = re.compile(r"([A-Z][a-z]?)(\d+(?:\.\d+)?)?")
 NEG_EN_RE = re.compile(
-    r"\b(?:not|never|no|neither|nor|without|cannot|can't|doesn't|don't|didn't|won't|isn't|aren't|wasn't|weren't|fail(?:s|ed)?|unable|lack(?:s|ed)?)\b",
+    r"\b(?:not|never|no|neither|nor|without|cannot|can't|doesn't|don't|didn't|won't|isn't|aren't|wasn't|weren't|"
+    r"fail(?:s|ed)?|unable|lack(?:s|ed)?|impossible|invisible|indispensable|incapable|incompatible|inaccurate|"
+    r"invalid|insufficient|inevitable|rather\s+than|non-[a-z]+)\b",
     re.I,
 )
-NEG_ZH_RE = re.compile(r"(?:不|未|无|没有|并非|绝非|无法|不能|未能|并未|尚未|缺乏|缺少|难以|无需|无须|毫不)")
+NEG_ZH_RE = re.compile(r"(?:不|未|无|没有|并非|绝非|而非|无法|不能|未能|并未|尚未|缺乏|缺少|难以|无需|无须|毫不)")
+ZH_AFFIRMATIVE_IDIOM_RE = re.compile(
+    r"(?:不\s*可\s*避\s*免|并行不悖|必\s*不\s*可\s*少|不\s*仅|不\s*但|不\s*过|不\s*断|不\s*同|不\s*小|不屈不挠|不知不觉|不得不)"
+)
+
+
+def _plain_chemical_norm(text: str) -> str:
+    return SUP_SUB_STRIP_RE.sub(r"\1", text).translate(SUB_SUP_TRANS)
 
 
 def extract_chemical_formulas(text: str) -> list[str]:
     """Extract tokens that decompose completely into >= 2 valid IUPAC element symbols with at least one digit."""
+    plain = _plain_chemical_norm(text)
     formulas: list[str] = []
     seen: set[str] = set()
-    for m in CHEM_CANDIDATE_RE.finditer(text):
+    for m in CHEM_CANDIDATE_RE.finditer(plain):
         tok = m.group(0)
         if tok in UNIT_TOKENS_EXCLUDED or not any(ch.isdigit() for ch in tok):
             continue
@@ -61,6 +81,29 @@ def extract_chemical_formulas(text: str) -> list[str]:
     return formulas
 
 
+def _strip_cites_and_chems_for_num_check(text: str) -> str:
+    """Remove inline superscript citations/author notes and chemical formulas while spacing math exponents for number checks."""
+    cleaned = INLINE_SUP_CITE_RE.sub("", text)
+    cleaned = INLINE_SUP_NOTE_RE.sub("", cleaned)
+    out_tokens: list[str] = []
+    for tok in cleaned.split():
+        chems = extract_chemical_formulas(tok)
+        if chems:
+            norm_tok = _plain_chemical_norm(tok)
+            for cf in chems:
+                norm_tok = re.sub(r"(?<![A-Za-z0-9])" + re.escape(cf) + r"(?![A-Za-z0-9])", "CHEM_TOK", norm_tok)
+            out_tokens.append(norm_tok)
+        else:
+            spaced = SUP_SUB_STRIP_RE.sub(r" \1 ", tok)
+            spaced = re.sub(
+                r"([A-Za-z])([₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹]+)",
+                lambda m: m.group(1) + " " + m.group(2).translate(SUB_SUP_TRANS) + " ",
+                spaced,
+            ).translate(SUB_SUP_TRANS)
+            out_tokens.append(spaced)
+    return " ".join(out_tokens)
+
+
 def _normalize_num_token(tok: str) -> str:
     norm = tok.strip().replace("％", "%").lower()
     if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?%?", norm):
@@ -69,15 +112,46 @@ def _normalize_num_token(tok: str) -> str:
 
 
 def _extract_target_numbers(text: str) -> tuple[set[str], set[str]]:
-    exact_set = {_normalize_num_token(n) for n in NUM_RE.findall(text)}
-    for mant, exp in SCI_TEN_RE.findall(text):
+    cleaned = _strip_cites_and_chems_for_num_check(text)
+    exact_set = {_normalize_num_token(n) for n in NUM_RE.findall(cleaned)}
+    for mant, exp in SCI_TEN_RE.findall(cleaned):
         exact_set.add(f"{mant}e{exp}")
     base_set = {n.rstrip("%") for n in exact_set}
     return exact_set, base_set
 
 
+def _extract_citations(text: str) -> list[str]:
+    cites: list[str] = []
+    for m in CITE_RE.finditer(text):
+        tok = m.group(2) or m.group(3)
+        cites.append(f"[{tok}]" if tok else m.group(1))
+    return cites
+
+
+def _english_glossary_match(target_norm: str, tgt_lower: str) -> bool:
+    if target_norm in tgt_lower:
+        return True
+    if not re.fullmatch(r"[a-z][a-z\s\-]+", target_norm):
+        return False
+    words = target_norm.split()
+    last = words[-1]
+    if last.endswith("ism") and len(last) > 4:
+        last_pat = re.escape(last[:-3]) + r"(?:ism|ist|ists|istic)"
+    elif last.endswith("y") and len(last) > 4:
+        last_pat = re.escape(last[:-1]) + r"(?:y|ies|ical|ian|ians)"
+    elif last.endswith("s") and len(last) > 3:
+        last_pat = re.escape(last[:-1]) + r"s?"
+    else:
+        last_pat = re.escape(last) + r"(?:s|es|al|ic)?"
+    prefix = r"\s+".join(re.escape(w) for w in words[:-1])
+    full_pat = (prefix + r"\s+" + last_pat) if prefix else last_pat
+    return bool(re.search(r"\b" + full_pat + r"\b", tgt_lower))
+
+
 def _normalize_citation(cite: str) -> str:
-    s = re.sub(r"[\u2013\u2014\u2212]", "-", cite)
+    s = re.sub(r"^\^\{(.+)\}$", r"[\1]", cite)
+    s = re.sub(r"[\u2013\u2014\u2212]", "-", s)
+    s = re.sub(r"\s*,\s*", ",", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
@@ -137,46 +211,59 @@ def verify_translation(
         if tgt.startswith("[UNTRANSLATED"):
             warnings.append(f"{sid}: marked intentionally untranslated.")
             continue
+        if (pair.get("translation_basis") == "preserve_reference_verbatim" or seg_by_id.get(sid, {}).get("is_reference")) and tgt == src.strip():
+            continue
 
         # Check numbers, formulas & citations preserved
-        src_nums = sorted({_normalize_num_token(n) for n in NUM_RE.findall(src)})
+        src_nums_exact, _ = _extract_target_numbers(src)
         tgt_nums_exact, tgt_nums_base = _extract_target_numbers(tgt)
         missing_nums = [
             n
-            for n in src_nums
+            for n in sorted(src_nums_exact)
             if n not in tgt_nums_exact and not (n.endswith("%") and n.rstrip("%") in tgt_nums_base)
         ]
         if missing_nums:
             invariant_issues.append({"seg_id": sid, "issue": "missing_numbers", "items": missing_nums[:5]})
 
         tgt_chems = set(extract_chemical_formulas(tgt))
-        missing_chem = [ch for ch in sorted(set(extract_chemical_formulas(src))) if ch not in tgt_chems and ch not in tgt]
+        tgt_plain = _plain_chemical_norm(tgt)
+        missing_chem = [ch for ch in sorted(set(extract_chemical_formulas(src))) if ch not in tgt_chems and ch not in tgt_plain]
         if missing_chem:
             invariant_issues.append({"seg_id": sid, "issue": "missing_chemical_or_formula_tokens", "items": missing_chem[:5]})
 
-        src_cites = sorted(set(CITE_RE.findall(src)))
-        tgt_cites_norm = {_normalize_citation(c) for c in CITE_RE.findall(tgt)}
+        src_cites = sorted(set(_extract_citations(src)))
+        tgt_cites_norm = {_normalize_citation(c) for c in _extract_citations(tgt)}
         missing_cites = [c for c in src_cites if _normalize_citation(c) not in tgt_cites_norm and c not in tgt]
         if missing_cites:
             invariant_issues.append({"seg_id": sid, "issue": "missing_citations", "items": missing_cites[:5]})
 
         # Negation parity check (flag if source has explicit negation but target has none)
-        src_has_neg = bool(NEG_EN_RE.search(src) or NEG_ZH_RE.search(src))
+        src_neg_clean = ZH_AFFIRMATIVE_IDIOM_RE.sub("", src)
+        src_has_neg = bool(NEG_EN_RE.search(src) or NEG_ZH_RE.search(src_neg_clean))
         tgt_has_neg = bool(NEG_EN_RE.search(tgt) or NEG_ZH_RE.search(tgt))
         if src_has_neg and not tgt_has_neg:
             invariant_issues.append({"seg_id": sid, "issue": "negation_check_needed", "items": ["source contains negation"]})
 
-        # Locked glossary consistency check
+        # Locked glossary consistency check (handles both English and Chinese terms)
+        src_plain = _plain_chemical_norm(src)
         for entry in glossary:
-            term = entry.get("term", "")
+            term = (entry.get("term") or "").strip()
             acr = (entry.get("acronym") or "").strip()
             target_term = (entry.get("target_term") or "").strip()
             if not target_term:
                 continue
-            term_in_src = bool(term and re.search(r"\b" + re.escape(term) + r"\b", src, re.I))
-            acr_in_src = bool(len(acr) >= 2 and re.search(r"\b" + re.escape(acr) + r"\b", src))
+            if re.search(r"[\u4e00-\u9fff]", term):
+                if term.endswith(("家", "者", "院", "系", "界", "派")):
+                    term_in_src = bool(term and term in src_plain)
+                else:
+                    term_in_src = bool(term and re.search(re.escape(term) + r"(?![家者院系界派])", src_plain))
+            else:
+                term_in_src = bool(term and re.search(r"\b" + re.escape(term) + r"\b", src_plain, re.I))
+            acr_in_src = bool(len(acr) >= 2 and re.search(r"\b" + re.escape(acr) + r"\b", src_plain))
             if term_in_src or acr_in_src:
-                if target_term not in tgt and (not acr or acr not in tgt):
+                target_norm = _plain_chemical_norm(target_term).lower()
+                tgt_ok = _english_glossary_match(target_norm, tgt_plain.lower()) or (target_term.lower() in tgt.lower()) or (acr and acr in tgt_plain)
+                if not tgt_ok:
                     glossary_issues.append({"seg_id": sid, "term": term or acr, "expected": target_term})
 
     if seg_by_id:

@@ -7,6 +7,15 @@ description: Faithful academic paper translation with domain glossary locking, p
 
 Deliver publication-grade, source-aligned bilingual scientific translations with locked domain terminology and zero distortion of numbers, units, equations, citations, or logical scope.
 
+## When to Use
+
+Use this skill whenever translating scientific papers, abstracts, sections, figures/tables, or page-anchored documents with domain terminology locking and invariant checks.
+
+## When NOT to Use
+
+Do **NOT** trigger this skill when:
+- The task only asks for raw PDF structural extraction without translation, same-language academic polishing, or BibTeX bibliography renumbering (use `reading-01`, `writing-02`, or `writing-04`).
+
 ## Runtime Contract & Budget Discipline
 
 - **Inputs:** `/input/case.json`, `task.md`, and source PDF or text/Markdown files under `/input/` (or pass `--input <path>` explicitly).
@@ -49,8 +58,16 @@ python3 -B /skills/weekly-skill/scripts/verify_translation.py \
 ```
 Fix any flagged segment omissions, dropped numbers/formulas/citations/units, polarity mismatches, or glossary drift until `--strict` exits `0`.
 
-### Step 5: Finalize Audit Metadata
-Confirm `status`, `sources`, `uncertainty` (e.g., OCR-derived pages, figure-embedded equations, untranslated reference strings), and `change_records` are accurate.
+### Step 5: `output_contract` & Case Question Completion, Then Finalize Audit Metadata
+Inspect `task.md` and every key declared in `/input/case.json`'s `output_contract`:
+- Ensure every declared `output_contract` key (including any translated summary, domain-specific prose, or bilingual pairs) is genuinely populated with grounded translations and exact page references rather than empty script placeholders, then re-run `verify_translation.py --strict` after your final edit.
+- Never mark `status: "completed"` while any `output_contract` key is empty/placeholder or any `bilingual_pairs` entry still contains `[TRANSLATION_PENDING]`; mark unreadable/graphic segments as `[UNTRANSLATED: <reason>]` with corresponding `uncertainty` entries and set `status: "partial"` when incomplete.
+- Confirm `status`, `sources`, `uncertainty` (e.g., OCR-derived pages, figure-embedded equations, untranslated reference strings), and `change_records` are accurate.
+
+## Dependencies, Scope & Limitations
+
+- **Baseline runtime:** Python 3.9+ standard library; optional `PyMuPDF` (`fitz`, preferred for span-level `^{}`/`_{}` and conserved-band multi-column order), `pdftotext`, and `tesseract` OCR fallback.
+- **Limits:** Deterministic script builds aligned segments, locked-glossary slots, and invariant checks; fluent idiom/register translation is executed segment-by-segment by the agent.
 
 ## Edge Cases
 

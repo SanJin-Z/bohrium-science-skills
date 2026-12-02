@@ -7,3 +7,6 @@ __pycache__/
 *.pyc
 sandbox/
 tasks/*/arm_repo/
+*.docx
+.~*
+HANDOFF.md
