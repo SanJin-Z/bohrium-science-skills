@@ -8,6 +8,7 @@ import json
 import re
 import sys
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -56,9 +57,15 @@ THIRD_PARTY_OWNER_RE = re.compile(
 )
 DOMAIN_REL_RE = re.compile(r"^domain:[a-z][a-z0-9_]{1,48}$")
 SALIENT_NUM_RE = re.compile(
-    r"(?:\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|fold|x|×|K|mK|eV|meV|THz|GHz|MHz|kHz|Hz|nm|um|μm|mm|cm|mg|kg|mM|μM|nM|ms|hrs|dB|°C)\b|"
+    r"(?:\d+(?:,\d{3})*(?:\.\d+)?(?:e[+-]?\d+)?\s*(?:%|percentage\s+points?|fold|x|×|K|mK|eV|meV|THz|GHz|MHz|kHz|Hz|nm|um|μm|mm|cm|mg|kg|mM|μM|nM|ms|hrs|dB|°C)\b|"
     r"\bp\s*[<>=≤≥]\s*0?\.\d+(?:e[+-]?\d+)?|"
-    r"(?<![A-Za-z0-9_.])\d+\.\d+(?![A-Za-z0-9_.]))",
+    r"(?<![A-Za-z0-9_.])\d+\.\d+(?:e[+-]?\d+)?(?![A-Za-z0-9_.]))",
+    re.I,
+)
+ANY_FLOAT_TOKEN_RE = re.compile(
+    r"(?<!\w)(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:×|x|\*)\s*10\s*\^?\s*\{?([+-]?\d+)\}?|"
+    r"(?<!\w)(\d+(?:,\d{3})*(?:\.\d+)?e[+-]?\d+)\b|"
+    r"(?<!\w)(\d+(?:,\d{3})*(?:\.\d+)?)(?:\s*(%|percentage\s+points?))?",
     re.I,
 )
 
@@ -83,18 +90,48 @@ def _norm_num_token(tok: str) -> str:
     return re.sub(r"\s+", "", t)
 
 
-def _extract_salient_numbers(text: str) -> list[str]:
-    found: list[str] = []
+def _extract_salient_numbers(text: str) -> list[tuple[str, bool]]:
+    found: list[tuple[str, bool]] = []
+    seen: set[tuple[str, bool]] = set()
     for m in SALIENT_NUM_RE.finditer(text):
         raw = m.group(0).strip()
-        # Extract the numeric core as well as unit-attached form
+        is_pct = bool(re.search(r"(?:%|percentage\s+points?)$", raw, re.I))
         core_m = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?(?:e[+-]?\d+)?", raw, re.I)
         if core_m:
-            found.append(core_m.group(0))
-    return list(dict.fromkeys(found))
+            pair = (core_m.group(0), is_pct)
+            if pair not in seen:
+                seen.add(pair)
+                found.append(pair)
+    return found
 
 
-def _number_in_source(num_tok: str, source_text: str) -> bool:
+def _parse_source_numbers(source_text: str) -> tuple[list[float], list[float]]:
+    ns = unicodedata.normalize("NFKC", source_text).replace("\u2212", "-")
+    all_vals: list[float] = []
+    pct_vals: list[float] = []
+    for m in ANY_FLOAT_TOKEN_RE.finditer(ns):
+        try:
+            if m.group(1) and m.group(2):
+                val = float(m.group(1).replace(",", "")) * (10.0 ** int(m.group(2)))
+                all_vals.append(val)
+            elif m.group(3):
+                val = float(m.group(3).replace(",", ""))
+                all_vals.append(val)
+            elif m.group(4):
+                val = float(m.group(4).replace(",", ""))
+                all_vals.append(val)
+                if m.group(5):
+                    pct_vals.append(val)
+        except Exception:
+            continue
+    return all_vals, pct_vals
+
+
+def _approx_equal(a: float, b: float) -> bool:
+    return abs(a - b) <= max(1e-9, 1e-6 * max(abs(a), abs(b)))
+
+
+def _number_in_source(num_tok: str, source_text: str, is_pct: bool = False) -> bool:
     nn = _norm_num_token(num_tok)
     ns = _norm_num_token(source_text)
     if nn in ns:
@@ -104,6 +141,17 @@ def _number_in_source(num_tok: str, source_text: str) -> bool:
         trimmed = nn.rstrip("0").rstrip(".")
         if trimmed and trimmed in ns:
             return True
+    try:
+        val_n = float(nn)
+    except Exception:
+        return False
+    all_vals, pct_vals = _parse_source_numbers(source_text)
+    if any(_approx_equal(val_n, vs) for vs in all_vals):
+        return True
+    if is_pct and any(_approx_equal(val_n / 100.0, vs) for vs in all_vals):
+        return True
+    if (not is_pct) and 0.0 < val_n <= 1.0 and any(_approx_equal(val_n * 100.0, vp) for vp in pct_vals):
+        return True
     return False
 
 
@@ -193,6 +241,15 @@ def _match_quote_in_targets(quote: str, targets: list[tuple[str, str]]) -> tuple
     return False, "not_found"
 
 
+def _extract_result_nanopubs(res: dict[str, Any]) -> list[dict[str, Any]]:
+    for key in ("nanopubs", "assertions", "claims"):
+        val = res.get(key)
+        if isinstance(val, list) and val:
+            return val
+    val = res.get("nanopubs")
+    return val if isinstance(val, list) else []
+
+
 def verify_nanopub(
     case_path: Path,
     index_path: Path,
@@ -200,9 +257,24 @@ def verify_nanopub(
     result_path: Path,
     trig_path: Path | None = None,
     strict: bool = False,
+    write_verification: bool = False,
 ) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
+    check_errs: dict[str, list[str]] = {
+        "contract_completeness": [],
+        "coordinate_grounding": [],
+        "verbatim_quote_grounding": [],
+        "numeric_grounding": [],
+        "attribution_and_evidence": [],
+        "table_anchor_consistency": [],
+        "rdf_export_sync": [],
+        "missing_info_and_status": [],
+    }
+
+    def _add_err(cat: str, msg: str) -> None:
+        errors.append(msg)
+        check_errs.setdefault(cat, []).append(msg)
 
     if not result_path.is_file():
         return {"ok": False, "errors": [f"Missing result.json: {result_path}"], "warnings": []}
@@ -210,31 +282,31 @@ def verify_nanopub(
     res = json.loads(result_path.read_text(encoding="utf-8"))
     status = str(res.get("status", "")).strip().lower()
     if status == "in_progress":
-        errors.append("Result status is still 'in_progress'; run extraction and nanopub_tool.py export before verification.")
+        _add_err("missing_info_and_status", "Result status is still 'in_progress'; run extraction and nanopub_tool.py export before verification.")
 
     case_data: dict[str, Any] = {}
     contract_keys: dict[str, Any] = {}
     if case_path.is_file():
         case_data = json.loads(case_path.read_text(encoding="utf-8"))
         if case_data.get("case_id") and res.get("case_id") != case_data["case_id"]:
-            errors.append("case_id mismatch.")
+            _add_err("contract_completeness", "case_id mismatch.")
         if isinstance(case_data.get("output_contract"), dict):
             contract_keys = case_data["output_contract"]
             miss = [k for k in contract_keys if k not in res]
             if miss:
-                errors.append(f"Missing output_contract keys: {miss}")
+                _add_err("contract_completeness", f"Missing output_contract keys: {miss}")
             elif strict and status == "completed":
-                skip_empty = {"uncertainty", "change_records", "candidate_conflicts"}
+                skip_empty = {"uncertainty", "change_records", "candidate_conflicts", "missing_information"}
                 for k in contract_keys:
                     if k in skip_empty:
                         continue
                     v = res.get(k)
                     if v is None or v == {} or (isinstance(v, str) and (not v.strip() or v.strip().lower() in PLACEHOLDER_STRINGS)):
-                        errors.append(f"Strict mode: output_contract key {k!r} is missing/placeholder ({v!r}).")
+                        _add_err("contract_completeness", f"Strict mode: output_contract key {k!r} is missing/placeholder ({v!r}).")
 
     for k in ("case_id", "status", "sources", "uncertainty", "change_records"):
         if k not in res:
-            errors.append(f"Missing audit key: {k}")
+            _add_err("contract_completeness", f"Missing audit key: {k}")
 
     # Load corpus index (supports both new corpus_index.json and legacy pages.json shape)
     pages_by_num: dict[int, list[tuple[str, str]]] = {}
@@ -242,6 +314,7 @@ def verify_nanopub(
     paras_by_src: dict[tuple[str, str], tuple[str, str]] = {}
     units_by_id: dict[str, dict[str, Any]] = {}
     paper_meta: dict[str, dict[str, Any]] = {}
+    idx_data: dict[str, Any] = {}
     non_ref_sections: set[str] = set()
     active_unit_count = 0
 
@@ -280,35 +353,41 @@ def verify_nanopub(
                 paras_by_src[(sid, str(p["paragraph_id"]))] = (nt, nd)
 
     # Cross-page adjacent pairs in pages_by_num / pages_by_src
-    nanopubs = res.get("nanopubs", [])
-    expects_nanopubs = (not contract_keys) or ("nanopubs" in contract_keys)
+    nanopubs = _extract_result_nanopubs(res)
+    expects_nanopubs = (not contract_keys) or any(k in contract_keys for k in ("nanopubs", "assertions", "claims"))
     if status == "completed" and active_unit_count > 0 and expects_nanopubs and not nanopubs:
-        errors.append("Completed status with readable corpus requires non-empty 'nanopubs'.")
+        _add_err("contract_completeness", "Completed status with readable corpus requires non-empty 'nanopubs'.")
 
+    jsonld_checked = False
     if jsonld_path is not None and (nanopubs or jsonld_path.is_file()):
+        jsonld_checked = True
         if not jsonld_path.is_file():
-            errors.append(f"Missing JSON-LD file: {jsonld_path}")
+            _add_err("rdf_export_sync", f"Missing JSON-LD file: {jsonld_path}")
         else:
             try:
                 ld = json.loads(jsonld_path.read_text(encoding="utf-8"))
                 if "@graph" not in ld or "@context" not in ld:
-                    errors.append("nanopubs.jsonld missing @context or @graph.")
+                    _add_err("rdf_export_sync", "nanopubs.jsonld missing @context or @graph.")
                 elif not isinstance(ld["@graph"], list):
-                    errors.append("nanopubs.jsonld @graph must be a list.")
+                    _add_err("rdf_export_sync", "nanopubs.jsonld @graph must be a list.")
                 elif len(ld["@graph"]) != len(nanopubs):
-                    errors.append(f"nanopubs.jsonld @graph count ({len(ld['@graph'])}) != result.json nanopubs count ({len(nanopubs)}).")
+                    _add_err("rdf_export_sync", f"nanopubs.jsonld @graph count ({len(ld['@graph'])}) != result.json nanopubs count ({len(nanopubs)}).")
             except Exception as exc:
-                errors.append(f"Invalid JSON-LD: {exc}")
+                _add_err("rdf_export_sync", f"Invalid JSON-LD: {exc}")
 
     resolved_trig: Path | None = trig_path
     if resolved_trig is None and isinstance(res.get("trig_path"), str) and res["trig_path"].strip():
         resolved_trig = result_path.parent / res["trig_path"].strip()
+    trig_checked = False
     if resolved_trig is not None and (nanopubs or resolved_trig.is_file()):
-        errors.extend(_check_trig(resolved_trig, nanopubs))
+        trig_checked = True
+        for te in _check_trig(resolved_trig, nanopubs):
+            _add_err("rdf_export_sync", te)
 
     canonical_relations, opposite_map = _load_relation_ontology()
     checked = 0
     matched = 0
+    table_anchors_checked = 0
     duplicate_count = 0
     seen_sigs: set[tuple[str, str, str, str]] = set()
     seen_pair_rels: dict[tuple[str, str, str, str], set[str]] = {}
@@ -330,18 +409,19 @@ def verify_nanopub(
         crel = str(assertion.get("canonical_relation", "")).strip()
 
         if not subj or not pred or not obj:
-            errors.append(f"{nid}: assertion missing subject/predicate/object.")
+            _add_err("attribution_and_evidence", f"{nid}: assertion missing subject/predicate/object.")
         subj_clean = re.sub(r"^[•▪●\-–—\s]+", "", subj).strip().lower()
         obj_clean = re.sub(r"^[•▪●\-–—\s]+", "", obj).strip().lower()
         if subj_clean in WEAK_ENTITIES:
-            errors.append(f"{nid}: generic or ungrounded pronoun subject {subj!r}.")
+            _add_err("attribution_and_evidence", f"{nid}: generic or ungrounded pronoun subject {subj!r}.")
         if obj_clean in WEAK_ENTITIES:
-            errors.append(f"{nid}: generic pronoun object {obj!r}.")
+            _add_err("attribution_and_evidence", f"{nid}: generic pronoun object {obj!r}.")
 
         if canonical_relations:
             if not crel or (crel not in canonical_relations and not DOMAIN_REL_RE.match(crel)):
-                errors.append(
-                    f"{nid}: invalid canonical_relation {crel!r}; must be in core ontology or 'domain:<snake_case>'."
+                _add_err(
+                    "attribution_and_evidence",
+                    f"{nid}: invalid canonical_relation {crel!r}; must be in core ontology or 'domain:<snake_case>'.",
                 )
 
         # Two orthogonal axes: attribution (owner/reported_by/transmission) + evidence_level (E1-E4)
@@ -349,26 +429,26 @@ def verify_nanopub(
         rep_by = str(prov.get("reported_by", "")).strip()
         trans = str(prov.get("transmission", "")).strip().lower()
         if not owner or not rep_by:
-            errors.append(f"{nid}: provenance missing owner or reported_by.")
+            _add_err("attribution_and_evidence", f"{nid}: provenance missing owner or reported_by.")
         if trans == "secondary" and owner.lower() in BAD_SECONDARY_OWNERS:
-            errors.append(f"{nid}: transmission='secondary' requires specific cited owner, got {owner!r}.")
+            _add_err("attribution_and_evidence", f"{nid}: transmission='secondary' requires specific cited owner, got {owner!r}.")
         if trans == "direct" and owner and owner != "paper_authors" and THIRD_PARTY_OWNER_RE.search(owner):
-            errors.append(f"{nid}: transmission='direct' conflicts with third-party owner {owner!r}.")
+            _add_err("attribution_and_evidence", f"{nid}: transmission='direct' conflicts with third-party owner {owner!r}.")
 
         ev_level = str(prov.get("evidence_level", "")).strip()
         conf = prov.get("confidence")
         conf_basis = str(prov.get("confidence_basis", "")).strip()
         if ev_level:
             if ev_level not in VALID_EVIDENCE_LEVELS:
-                errors.append(f"{nid}: invalid evidence_level {ev_level!r}; expected one of {sorted(VALID_EVIDENCE_LEVELS)}.")
+                _add_err("attribution_and_evidence", f"{nid}: invalid evidence_level {ev_level!r}; expected one of {sorted(VALID_EVIDENCE_LEVELS)}.")
             if ev_level == "E4_speculative" and isinstance(conf, (int, float)) and conf >= 0.8:
-                errors.append(f"{nid}: E4_speculative claim cannot carry high confidence ({conf}).")
+                _add_err("attribution_and_evidence", f"{nid}: E4_speculative claim cannot carry high confidence ({conf}).")
         elif strict:
-            errors.append(f"{nid}: missing evidence_level (E1_direct_explicit | E2_table_or_derived | E3_secondary_reported | E4_speculative).")
+            _add_err("attribution_and_evidence", f"{nid}: missing evidence_level (E1_direct_explicit | E2_table_or_derived | E3_secondary_reported | E4_speculative).")
 
         sec_val = str(prov.get("section", "")).strip()
         if not sec_val or sec_val == "see_page_context":
-            errors.append(f"{nid}: provenance missing real section anchor ({sec_val!r}).")
+            _add_err("coordinate_grounding", f"{nid}: provenance missing real section anchor ({sec_val!r}).")
         else:
             covered_sections.add(sec_val)
 
@@ -391,16 +471,16 @@ def verify_nanopub(
         pauth = str(pub.get("authors", "")).strip()
         pid_val = str(pub.get("identifier", "")).strip()
         if not ptitle or not pid_val:
-            errors.append(f"{nid}: pubinfo missing paper_title or identifier.")
+            _add_err("attribution_and_evidence", f"{nid}: pubinfo missing paper_title or identifier.")
         if pauth == "unknown_verify_header" or (len(pauth) >= 8 and ptitle and pauth.lower() in ptitle.lower()):
-            errors.append(f"{nid}: pubinfo.authors looks invalid or overlaps paper_title ({pauth!r}).")
+            _add_err("attribution_and_evidence", f"{nid}: pubinfo.authors looks invalid or overlaps paper_title ({pauth!r}).")
 
         # Dedup & opposite relation scan
         sig = (_norm(subj), crel, _norm(obj)[:60], pol)
         if sig in seen_sigs:
             duplicate_count += 1
             if strict:
-                errors.append(f"{nid}: duplicate nanopublication assertion ({subj[:30]!r} / {crel}).")
+                _add_err("attribution_and_evidence", f"{nid}: duplicate nanopublication assertion ({subj[:30]!r} / {crel}).")
             else:
                 warnings.append(f"{nid}: duplicate nanopublication assertion ({subj[:30]!r} / {crel}).")
         else:
@@ -434,9 +514,9 @@ def verify_nanopub(
 
         if meta_for_src.get("location_type") == "paragraph_id" or loc_type == "paragraph_id":
             if isinstance(pno, int) or (isinstance(pno, list) and pno):
-                errors.append(f"{nid}: JATS/paragraph_id source {sid!r} must NOT fabricate PDF page={pno!r}.")
+                _add_err("coordinate_grounding", f"{nid}: JATS/paragraph_id source {sid!r} must NOT fabricate PDF page={pno!r}.")
             if not para_id:
-                errors.append(f"{nid}: paragraph_id source {sid!r} requires 'paragraph_id'.")
+                _add_err("coordinate_grounding", f"{nid}: paragraph_id source {sid!r} requires 'paragraph_id'.")
 
         if isinstance(pno, int):
             covered_pages.add(pno)
@@ -471,7 +551,7 @@ def verify_nanopub(
                 targets.extend(pages_by_num[pno])
             else:
                 if pages_by_num:
-                    errors.append(f"{nid}: invalid provenance page {pno!r}.")
+                    _add_err("coordinate_grounding", f"{nid}: invalid provenance page {pno!r}.")
             # Cross-page window support
             if (pno + 1) in pages_by_num:
                 for cur_nt, cur_nd in list(targets):
@@ -486,30 +566,51 @@ def verify_nanopub(
         has_corpus = bool(units_by_id or pages_by_num or paras_by_src)
         if has_corpus and quote:
             if not targets:
-                errors.append(f"{nid}: cannot resolve source unit/page/paragraph for provenance check.")
+                _add_err("coordinate_grounding", f"{nid}: cannot resolve source unit/page/paragraph for provenance check.")
             else:
                 checked += 1
                 ok_q, reason = _match_quote_in_targets(quote, targets)
                 if ok_q:
                     matched += 1
                 elif reason == "tail_mismatch":
-                    errors.append(f"{nid}: evidence_quote prefix matches source but body/tail diverges (possible truncation or hallucination).")
+                    _add_err("verbatim_quote_grounding", f"{nid}: evidence_quote prefix matches source but body/tail diverges (possible truncation or hallucination).")
                 else:
-                    errors.append(f"{nid}: evidence_quote not grounded verbatim at declared location.")
+                    _add_err("verbatim_quote_grounding", f"{nid}: evidence_quote not grounded verbatim at declared location.")
 
-        # Numeric Grounding Audit (Anti-Hallucination)
+        # Numeric Grounding Audit (Anti-Hallucination with format equivalence)
+        backing_text = quote + " " + " ".join(raw_unit_texts)
         if quote:
             claim_text = " ".join([subj, pred, obj, cond, scope])
             salient_nums = _extract_salient_numbers(claim_text)
             if salient_nums:
-                backing_text = quote + " " + " ".join(raw_unit_texts)
-                missing_nums = [n for n in salient_nums if not _number_in_source(n, backing_text)]
+                missing_nums = [n for n, is_pct in salient_nums if not _number_in_source(n, backing_text, is_pct=is_pct)]
                 if missing_nums:
                     is_derived_ok = (ev_level == "E2_table_or_derived" and len(conf_basis) >= 12)
                     if not is_derived_ok:
-                        errors.append(
-                            f"{nid}: numeric grounding failure — assertion number(s) {missing_nums} not found in cited quote/unit (use exact source numbers or document E2_table_or_derived)."
+                        _add_err(
+                            "numeric_grounding",
+                            f"{nid}: numeric grounding failure — assertion number(s) {missing_nums} not found in cited quote/unit (use exact source numbers or document E2_table_or_derived).",
                         )
+
+        # Structured Table Anchor Verification
+        ta = prov.get("table_anchor")
+        if ta is not None:
+            table_anchors_checked += 1
+            if not isinstance(ta, dict) or not str(ta.get("table_id", "")).strip() or not str(ta.get("value", "")).strip():
+                _add_err("table_anchor_consistency", f"{nid}: table_anchor must be a dict with non-empty 'table_id' and 'value'.")
+            else:
+                tval = str(ta.get("value", "")).strip()
+                if backing_text.strip():
+                    val_matched = _norm(tval) in _norm(backing_text)
+                    if not val_matched:
+                        t_nums = _extract_salient_numbers(tval)
+                        if not t_nums:
+                            raw_t_nums = re.findall(r"\d+(?:,\d{3})*(?:\.\d+)?(?:e[+-]?\d+)?", tval, re.I)
+                            t_nums = [(rn, "%" in tval) for rn in raw_t_nums]
+                        if t_nums and all(_number_in_source(tn, backing_text, is_pct=ip) for tn, ip in t_nums):
+                            val_matched = True
+                    if not val_matched:
+                        _add_err("table_anchor_consistency", f"{nid}: table_anchor value {tval!r} ({ta.get('table_id')}) not grounded in cited unit/quote.")
 
     if len(non_ref_sections) >= 3 and nanopubs and len(covered_sections) == 1:
         only_sec = next(iter(covered_sections))
@@ -518,21 +619,87 @@ def verify_nanopub(
 
     hit_rate = round(matched / checked, 4) if checked else 1.0
     if checked > 0 and hit_rate < 0.85:
-        errors.append(f"Provenance evidence quote match rate too low: {hit_rate} ({matched}/{checked}).")
+        _add_err("verbatim_quote_grounding", f"Provenance evidence quote match rate too low: {hit_rate} ({matched}/{checked}).")
 
-    return {
+    parse_status = str(res.get("parse_status") or idx_data.get("parse_status") or ("failed" if status == "failed" else "ok")).strip().lower()
+    if strict and parse_status == "partial":
+        has_missing_decl = bool(res.get("missing_information") or res.get("uncertainty"))
+        if not has_missing_decl:
+            _add_err("missing_info_and_status", "parse_status='partial' requires non-empty missing_information or uncertainty documentation.")
+
+    if status == "failed" or parse_status == "failed":
+        case_status = "failed"
+    elif parse_status == "partial" and not nanopubs and active_unit_count == 0:
+        case_status = "blocked"
+    elif errors or status in ("in_progress", "partial"):
+        case_status = "incomplete"
+    else:
+        case_status = "complete"
+
+    checks = {
+        "contract_completeness": "fail" if check_errs["contract_completeness"] else "pass",
+        "coordinate_grounding": "fail" if check_errs["coordinate_grounding"] else "pass",
+        "verbatim_quote_grounding": "fail" if check_errs["verbatim_quote_grounding"] else "pass",
+        "numeric_grounding": "fail" if check_errs["numeric_grounding"] else "pass",
+        "attribution_and_evidence": "fail" if check_errs["attribution_and_evidence"] else "pass",
+        "table_anchor_consistency": "not_applicable" if table_anchors_checked == 0 else ("fail" if check_errs["table_anchor_consistency"] else "pass"),
+        "rdf_export_sync": "not_applicable" if not (jsonld_checked or trig_checked) else ("fail" if check_errs["rdf_export_sync"] else "pass"),
+        "missing_info_and_status": "fail" if check_errs["missing_info_and_status"] else "pass",
+    }
+
+    report = {
         "ok": len(errors) == 0,
         "status": status,
+        "parse_status": parse_status,
+        "case_status": case_status,
         "nanopub_count": len(nanopubs),
         "anchors_checked": checked,
         "anchors_matched": matched,
         "anchor_hit_rate": hit_rate,
+        "table_anchors_checked": table_anchors_checked,
         "duplicate_count": duplicate_count,
-        "trig_checked": resolved_trig is not None,
+        "trig_checked": trig_checked,
         "canonical_vocab_checked": bool(canonical_relations),
+        "checks": checks,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
         "errors": errors,
         "warnings": warnings,
     }
+
+    if write_verification:
+        res["parse_status"] = parse_status
+        res["case_status"] = case_status
+        res["verification"] = {
+            "verified_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ok": report["ok"],
+            "strict": strict,
+            "parse_status": parse_status,
+            "case_status": case_status,
+            "nanopub_count": len(nanopubs),
+            "anchors_checked": checked,
+            "anchors_matched": matched,
+            "anchor_hit_rate": hit_rate,
+            "table_anchors_checked": table_anchors_checked,
+            "checks": checks,
+            "error_count": len(errors),
+            "warning_count": len(warnings),
+            "errors": errors,
+            "warnings": warnings,
+        }
+        cr = res.get("change_records")
+        if not isinstance(cr, list):
+            cr = []
+        cr = [x for x in cr if not (isinstance(x, dict) and x.get("step") == "verify")]
+        cr.append({
+            "step": "verify",
+            "timestamp_utc": res["verification"]["verified_at_utc"],
+            "summary": f"Verification ok={report['ok']}, case_status={case_status!r}, parse_status={parse_status!r}, anchor_hit_rate={hit_rate}.",
+        })
+        res["change_records"] = cr
+        result_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return report
 
 
 def main() -> int:
@@ -543,9 +710,18 @@ def main() -> int:
     parser.add_argument("--result", type=Path, default=Path("/app/output/result.json"))
     parser.add_argument("--trig", type=Path, default=None)
     parser.add_argument("--strict", action="store_true", help="Enforce strict output_contract, deduplication, and completion checks.")
+    parser.add_argument("--write-verification", action="store_true", help="Write self-verifying checks, parse_status, and case_status into result.json.")
     args = parser.parse_args()
 
-    rep = verify_nanopub(args.case_json, args.index, args.jsonld, args.result, trig_path=args.trig, strict=args.strict)
+    rep = verify_nanopub(
+        args.case_json,
+        args.index,
+        args.jsonld,
+        args.result,
+        trig_path=args.trig,
+        strict=args.strict,
+        write_verification=args.write_verification,
+    )
     print(json.dumps(rep, ensure_ascii=False, indent=2))
     return 0 if rep["ok"] else 1
 

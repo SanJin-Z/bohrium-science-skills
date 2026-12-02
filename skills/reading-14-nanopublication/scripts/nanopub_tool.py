@@ -118,6 +118,16 @@ OCR_MAX_PAGES = 6
 OCR_PAGE_TIMEOUT_S = 15
 OCR_TOTAL_BUDGET_S = 60.0
 OCR_DPI = 200
+HARD_UNREADABLE_ISSUES = {
+    "missing_source",
+    "encrypted_pdf",
+    "garbled_or_mojibake_text",
+    "low_text_or_scanned_page",
+    "unreadable_needs_ocr_budget_capped",
+    "ocr_timeout_or_error",
+    "empty_json_material",
+    "missing_backend",
+}
 CHUNK_CHAR_LIMIT = 28000
 CHUNK_THRESHOLD = 30000
 
@@ -1228,24 +1238,172 @@ def _build_task_brief(case_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _format_coord(u: dict[str, Any]) -> str:
+    loc_type = u.get("location_type")
+    if loc_type == "pdf_page":
+        return f"p.{u.get('page', '?')}"
+    if loc_type == "paragraph_id":
+        return f"para:{u.get('paragraph_id', '?')}"
+    lr = u.get("line_range")
+    if isinstance(lr, list) and len(lr) >= 2:
+        return f"L{lr[0]}-L{lr[-1]}"
+    return str(u.get("paragraph_id") or "doc")
+
+
+def _compute_parse_status(
+    sources_meta: list[dict[str, Any]],
+    all_units: list[dict[str, Any]],
+    all_uncertainty: list[dict[str, Any]],
+) -> tuple[str, dict[str, str]]:
+    per_source: dict[str, str] = {}
+    for sm in sources_meta:
+        sid = str(sm.get("source_id") or "")
+        readable_cnt = sum(
+            1
+            for u in all_units
+            if u.get("source_id") == sid
+            and not u.get("is_reference")
+            and not u.get("garbled")
+            and len(str(u.get("text", "")).strip()) >= 10
+        )
+        hard_uncs = [
+            u for u in all_uncertainty
+            if u.get("source_id") == sid and u.get("issue") in HARD_UNREADABLE_ISSUES
+        ]
+        if readable_cnt == 0 or sm.get("backend") == "none":
+            per_source[sid] = "failed"
+        elif hard_uncs:
+            per_source[sid] = "partial"
+        else:
+            per_source[sid] = "ok"
+    if not per_source or all(st == "failed" for st in per_source.values()):
+        overall = "failed"
+    elif any(st in ("partial", "failed") for st in per_source.values()):
+        overall = "partial"
+    else:
+        overall = "ok"
+    return overall, per_source
+
+
+def _build_document_structure(
+    sources_meta: list[dict[str, Any]],
+    all_units: list[dict[str, Any]],
+    source_records: list[dict[str, Any]],
+    per_source_parse_status: dict[str, str],
+) -> dict[str, Any]:
+    pages_by_sid = {sr["source_id"]: sr.get("pages") for sr in source_records}
+    out_sources: list[dict[str, Any]] = []
+    for sm in sources_meta:
+        sid = str(sm.get("source_id") or "")
+        src_units = [u for u in all_units if u.get("source_id") == sid and not u.get("is_reference")]
+        abs_unit = next(
+            (u for u in src_units if re.search(r"abstract|opening|摘要", str(u.get("section", "")), re.I)),
+            src_units[0] if src_units else None,
+        )
+        abstract_preview = (abs_unit.get("text", "")[:500] if abs_unit else "")
+
+        sec_order: list[str] = []
+        sec_map: dict[str, list[dict[str, Any]]] = {}
+        for u in src_units:
+            sec = str(u.get("section") or "Body")
+            if sec not in sec_map:
+                if len(sec_order) >= 40:
+                    continue
+                sec_order.append(sec)
+                sec_map[sec] = []
+            sec_map[sec].append(u)
+
+        sections_list: list[dict[str, Any]] = []
+        for sec in sec_order:
+            su = sec_map[sec]
+            c_first = _format_coord(su[0])
+            c_last = _format_coord(su[-1])
+            coord_range = c_first if c_first == c_last else f"{c_first}..{c_last}"
+            sections_list.append({
+                "section": sec,
+                "coord_range": coord_range,
+                "unit_count": len(su),
+                "first_unit_id": su[0]["unit_id"],
+                "last_unit_id": su[-1]["unit_id"],
+            })
+
+        tables_and_figures: list[dict[str, Any]] = []
+        seen_refs: set[str] = set()
+        for u in src_units:
+            for ref in u.get("figure_table_refs", []):
+                ref_key = f"{sid}:{ref}"
+                if ref_key in seen_refs or len(tables_and_figures) >= 30:
+                    continue
+                seen_refs.add(ref_key)
+                tables_and_figures.append({
+                    "ref": ref,
+                    "unit_id": u["unit_id"],
+                    "coord": _format_coord(u),
+                    "caption_preview": u.get("text", "")[:140],
+                })
+
+        out_sources.append({
+            "source_id": sid,
+            "title": sm.get("paper_title", ""),
+            "authors": sm.get("authors", ""),
+            "identifier": sm.get("identifier", ""),
+            "location_type": sm.get("location_type", ""),
+            "total_pages": pages_by_sid.get(sid),
+            "parse_status": per_source_parse_status.get(sid, "ok"),
+            "abstract_preview": abstract_preview,
+            "sections": sections_list,
+            "tables_and_figures": tables_and_figures,
+        })
+    return {"source_count": len(out_sources), "sources": out_sources}
+
+
+def _build_missing_information(all_uncertainty: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for u in all_uncertainty:
+        issue = str(u.get("issue") or "")
+        if issue not in HARD_UNREADABLE_ISSUES:
+            continue
+        scope = "source_corpus" if issue in ("missing_source", "encrypted_pdf", "empty_json_material", "missing_backend") else "page_or_section_content"
+        loc = f"p.{u['page']}" if u.get("page") is not None else "document"
+        rec = {
+            "field_or_scope": scope,
+            "source_id": str(u.get("source_id") or "S1"),
+            "location": loc,
+            "reason": str(u.get("detail") or issue),
+            "issue_code": issue,
+        }
+        sig = json.dumps(rec, sort_keys=True, ensure_ascii=False)
+        if sig not in seen:
+            seen.add(sig)
+            items.append(rec)
+    return items
+
+
 def _render_reading_pack(
     work_dir: Path,
     brief: dict[str, Any],
     sources_meta: list[dict[str, Any]],
     units: list[dict[str, Any]],
     ref_pages_by_source: dict[str, list[int]],
+    parse_status: str = "ok",
+    doc_structure: dict[str, Any] | None = None,
 ) -> tuple[Path, list[str]]:
     header_lines = [
         "# Reading Pack & Task Brief",
         "",
         "## Output Contract & Task Brief",
         f"- `case_id`: `{brief['case_id']}`",
+        f"- `parse_status`: `{parse_status}`",
         f"- `output_contract` fields & expected types: `{json.dumps(brief['output_contract_keys'], ensure_ascii=False)}`",
     ]
     if brief["task_payload"]:
         header_lines.append(f"- Task-specific payload (`questions` / `candidate_claims` / mode hints): `{json.dumps(brief['task_payload'], ensure_ascii=False)[:2500]}`")
     else:
         header_lines.append("- Mode hint: Full-paper atomic Nanopublication extraction (`nanopubs` + `pubinfo` + all `output_contract` keys).")
+    if doc_structure and doc_structure.get("sources"):
+        sec_counts = {s["source_id"]: len(s.get("sections", [])) for s in doc_structure["sources"]}
+        header_lines.append(f"- `document_structure` section index counts: `{json.dumps(sec_counts, ensure_ascii=False)}`")
 
     header_lines += ["", "## Isolated Per-Source Metadata & Text Quality"]
     for sm in sources_meta:
@@ -1341,12 +1499,16 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         res = _scaffold_contract(case_data)
         res["case_id"] = case_data.get("case_id", res.get("case_id", ""))
         res["status"] = "failed"
+        res["parse_status"] = "failed"
+        res["case_status"] = "failed"
         res["sources"] = []
         res.setdefault("nanopubs", [])
+        res["document_structure"] = {"source_count": 0, "sources": []}
         res["uncertainty"] = [{"page": None, "issue": "missing_source", "detail": "No valid input source file found."}]
+        res["missing_information"] = _build_missing_information(res["uncertainty"])
         res["change_records"] = [{"step": "ingest", "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "summary": "No source file found."}]
         (args.output_dir / "result.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(json.dumps({"ok": False, "status": "failed", "issue": "missing_source"}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": False, "status": "failed", "parse_status": "failed", "case_status": "failed", "issue": "missing_source"}, ensure_ascii=False, indent=2))
         return 1
 
     all_pages: list[dict[str, Any]] = []
@@ -1418,12 +1580,19 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             "identifier": pubinfo["identifier"],
         })
 
+    parse_status, per_source_ps = _compute_parse_status(sources_meta, all_units, all_uncertainty)
+    doc_structure = _build_document_structure(sources_meta, all_units, source_records, per_source_ps)
+    missing_info = _build_missing_information(all_uncertainty)
+
     corpus_index = {
-        "schema_version": "2.0",
+        "schema_version": "3.0",
         "case_id": case_data.get("case_id", ""),
+        "parse_status": parse_status,
         "sources": source_records,
         "pubinfo_by_source": pubinfo_by_source,
         "paper_meta": {m["source_id"]: m for m in sources_meta},
+        "document_structure": doc_structure,
+        "missing_information": missing_info,
         "pages": all_pages,
         "units": all_units,
     }
@@ -1431,30 +1600,38 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     index_path.write_text(json.dumps(corpus_index, ensure_ascii=False, indent=2), encoding="utf-8")
 
     brief = _build_task_brief(case_data)
-    pack_path, chunk_files = _render_reading_pack(args.work_dir, brief, sources_meta, all_units, ref_pages_by_source)
+    pack_path, chunk_files = _render_reading_pack(
+        args.work_dir, brief, sources_meta, all_units, ref_pages_by_source,
+        parse_status=parse_status, doc_structure=doc_structure,
+    )
 
     # Determine initial skeleton status: encrypted/completely empty -> partial, otherwise in_progress (NEVER fake completed!)
     active_count = sum(1 for u in all_units if not u.get("is_reference") and not u.get("garbled"))
     encrypted_only = any(u.get("issue") == "encrypted_pdf" for u in all_uncertainty) and active_count == 0
     all_unreadable = active_count == 0
     init_status = "partial" if (encrypted_only or all_unreadable) else "in_progress"
+    init_case_status = "blocked" if all_unreadable else "in_progress"
 
     res = _scaffold_contract(case_data)
     res["case_id"] = case_data.get("case_id", res.get("case_id", ""))
     res["status"] = init_status
+    res["parse_status"] = parse_status
+    res["case_status"] = init_case_status
     res["sources"] = source_records
     res["pubinfo"] = next(iter(pubinfo_by_source.values()))
     if len(pubinfo_by_source) > 1:
         res["pubinfo_list"] = list(pubinfo_by_source.values())
     res.setdefault("nanopubs", [])
+    res["document_structure"] = doc_structure
     res["uncertainty"] = all_uncertainty
+    res["missing_information"] = missing_info
     res["change_records"] = [
         {
             "step": "ingest",
             "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "summary": (
                 f"Ingested {len(sources)} source(s) into {len(all_units)} indexed units "
-                f"({active_count} content units); wrote skeleton status={init_status!r}."
+                f"({active_count} content units); status={init_status!r}, parse_status={parse_status!r}."
             ),
         }
     ]
@@ -1463,12 +1640,15 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     print(json.dumps({
         "ok": True,
         "status": init_status,
+        "parse_status": parse_status,
+        "case_status": init_case_status,
         "sources": len(sources),
         "active_units": active_count,
         "index_path": str(index_path),
         "reading_pack": str(pack_path),
         "chunks": chunk_files,
         "uncertainty_count": len(all_uncertainty),
+        "missing_information_count": len(missing_info),
     }, ensure_ascii=False, indent=2))
     return 0
 
@@ -1601,6 +1781,7 @@ def _write_exports(nanopubs: list[dict[str, Any]], output_dir: Path, onto: dict[
             "line_range": "ex:line_range",
             "section": "ex:section",
             "figure_table_refs": "ex:figure_table_refs",
+            "table_anchor": "ex:table_anchor",
             "evidence_level": "ex:evidence_level",
             "confidence": "ex:confidence",
             "confidence_basis": "ex:confidence_basis",
@@ -1693,6 +1874,10 @@ def _write_exports(nanopubs: list[dict[str, Any]], output_dir: Path, onto: dict[
             f"dce:date {json.dumps(str(pub.get('year', 'unknown')), ensure_ascii=False)} ; "
             f"pav:version {json.dumps(str(pub.get('version', 'unknown')), ensure_ascii=False)} . }}"
         )
+
+        ta = p.get("table_anchor")
+        if isinstance(ta, dict) and ta.get("table_id"):
+            loc_str = f"{loc_str} ({ta.get('table_id')}: {ta.get('row', '')}/{ta.get('column', '')}={ta.get('value', '')})"
 
         esc = lambda x: str(x).replace("|", "\\|").replace("\n", " ")[:90]
         md_rows.append(
@@ -1799,6 +1984,17 @@ def _hydrate_nanopub(
         "confidence": conf_val,
         "confidence_basis": conf_basis,
     }
+    raw_ta = raw.get("table_anchor") or p_in.get("table_anchor")
+    if isinstance(raw_ta, dict) and any(str(raw_ta.get(k, "")).strip() for k in ("table_id", "row", "column", "value")):
+        ta_norm = dict(raw_ta)
+        for tk in ("table_id", "row", "column", "value"):
+            if tk in ta_norm and ta_norm[tk] is not None:
+                ta_norm[tk] = str(ta_norm[tk]).strip()
+        prov["table_anchor"] = ta_norm
+        tid = ta_norm.get("table_id", "")
+        if tid and tid not in ft_refs:
+            ft_refs.append(tid)
+            prov["figure_table_refs"] = ft_refs
     if loc_type == "pdf_page":
         if matched_units:
             pages_u = sorted({int(u["page"]) for u in matched_units if isinstance(u.get("page"), int)})
@@ -1823,6 +2019,72 @@ def _hydrate_nanopub(
     }
 
 
+def _extract_claim_list(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+    for key in ("nanopubs", "assertions", "claims", "units"):
+        val = payload.get(key)
+        if isinstance(val, list) and val:
+            return val, key
+    val = payload.get("nanopubs")
+    return (val if isinstance(val, list) else []), "nanopubs"
+
+
+def _suggest_units_for_missing(
+    item: dict[str, Any],
+    bad_uid: str,
+    unit_map: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    a_in = item.get("assertion") if isinstance(item.get("assertion"), dict) else item
+    p_in = item.get("provenance") if isinstance(item.get("provenance"), dict) else item
+    q_text = " ".join(
+        str(x or "")
+        for x in (
+            item.get("quote_hint"),
+            p_in.get("quote_hint"),
+            p_in.get("evidence_quote"),
+            a_in.get("subject"),
+            a_in.get("object"),
+        )
+    ).strip()
+    scored: list[tuple[float, dict[str, Any]]] = []
+    bad_num_m = re.search(r"(\d+)", str(bad_uid))
+    bad_num = int(bad_num_m.group(1)) if bad_num_m else 0
+    for u in unit_map.values():
+        if u.get("is_reference"):
+            continue
+        sc = _score_unit_match(q_text, u.get("text", "")) if q_text else 0.0
+        u_num_m = re.search(r"(\d+)", str(u.get("unit_id", "")))
+        u_num = int(u_num_m.group(1)) if u_num_m else 0
+        dist_bonus = 1.0 / (1.0 + abs(u_num - bad_num)) if bad_num_m else 0.0
+        scored.append((sc + dist_bonus, u))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [
+        {
+            "unit_id": u["unit_id"],
+            "coord": _format_coord(u),
+            "section": u.get("section", ""),
+            "preview": u.get("text", "")[:90],
+        }
+        for _, u in scored[:3]
+    ]
+
+
+def _merge_missing_info(*lists: Any) -> list[dict[str, Any]]:
+    merged_list: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for lst in lists:
+        if not isinstance(lst, list):
+            continue
+        for item in lst:
+            sig = json.dumps(item, sort_keys=True, ensure_ascii=False) if isinstance(item, dict) else str(item)
+            if sig not in seen:
+                seen.add(sig)
+                if isinstance(item, dict):
+                    merged_list.append(item)
+                elif str(item).strip():
+                    merged_list.append({"field_or_scope": "reported", "reason": str(item).strip()})
+    return merged_list
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     onto, v2c = _load_relation_vocabulary()
     case_data: dict[str, Any] = json.loads(args.case_json.read_text(encoding="utf-8")) if args.case_json and args.case_json.is_file() else {}
@@ -1845,19 +2107,36 @@ def cmd_export(args: argparse.Namespace) -> int:
     if isinstance(payload, list):
         draft_nps = payload
         draft_meta: dict[str, Any] = {}
+        claim_source_key = "nanopubs"
     else:
-        draft_nps = payload.get("nanopubs", [])
+        draft_nps, claim_source_key = _extract_claim_list(payload)
         draft_meta = payload
 
-    # Check unresolved unit_ids when index is provided
+    # Check unresolved unit_ids when index is provided and provide nearest candidates
     missing_units: list[str] = []
+    suggestions: dict[str, list[dict[str, Any]]] = {}
     for i, item in enumerate(draft_nps, start=1):
-        uids = item.get("unit_ids") or ([item["unit_id"]] if item.get("unit_id") else [])
+        p_in = item.get("provenance") if isinstance(item.get("provenance"), dict) else {}
+        uids_raw = item.get("unit_ids") or p_in.get("unit_ids")
+        if isinstance(uids_raw, list) and uids_raw:
+            uids = [str(x).strip() for x in uids_raw if str(x).strip()]
+        else:
+            single_uid = item.get("unit_id") or p_in.get("unit_id")
+            uids = [str(single_uid).strip()] if single_uid else []
         for uid in uids:
             if unit_map and uid not in unit_map:
-                missing_units.append(f"{item.get('id', f'NP_{i:03d}')}:{uid}")
+                err_key = f"{item.get('id', f'NP_{i:03d}')}:{uid}"
+                missing_units.append(err_key)
+                suggestions[err_key] = _suggest_units_for_missing(item, uid, unit_map)
     if missing_units:
-        print(json.dumps({"ok": False, "error": f"Unknown unit_id reference(s): {missing_units}"}))
+        sorted_uids = sorted(unit_map.keys())
+        uid_range = f"{sorted_uids[0]}..{sorted_uids[-1]}" if sorted_uids else "none"
+        print(json.dumps({
+            "ok": False,
+            "error": f"Unknown unit_id reference(s): {missing_units}",
+            "valid_unit_id_range": uid_range,
+            "suggestions": suggestions,
+        }, ensure_ascii=False, indent=2))
         return 1
 
     hydrated = [_hydrate_nanopub(item, idx, unit_map, pubinfo_by_source, onto, v2c) for idx, item in enumerate(draft_nps, start=1)]
@@ -1888,12 +2167,16 @@ def cmd_export(args: argparse.Namespace) -> int:
         for k, v in _scaffold_contract(case_data).items():
             merged.setdefault(k, v)
     # Apply explicit overrides or top-level contract answers from draft
+    skip_draft_keys = {"nanopubs", "assertions", "claims", "units", "output_contract_answers", "unit_map", "missing_information"}
     for k, v in draft_meta.items():
-        if k in ("nanopubs", "output_contract_answers", "unit_map"):
+        if k in skip_draft_keys:
             continue
         merged[k] = v
-    if isinstance(draft_meta.get("output_contract_answers"), dict):
-        for k, v in draft_meta["output_contract_answers"].items():
+    answers_dict = draft_meta.get("output_contract_answers")
+    if isinstance(answers_dict, dict):
+        for k, v in answers_dict.items():
+            if k == "missing_information":
+                continue
             merged[k] = v
 
     merged["case_id"] = case_data.get("case_id") or merged.get("case_id") or ""
@@ -1902,6 +2185,30 @@ def cmd_export(args: argparse.Namespace) -> int:
     elif not merged.get("status") or merged.get("status") == "in_progress":
         merged["status"] = "completed"
     merged["nanopubs"] = hydrated
+    if isinstance(contract, dict):
+        for alias_k in ("assertions", "claims"):
+            if isinstance(contract.get(alias_k), list) and not merged.get(alias_k):
+                merged[alias_k] = hydrated
+    elif claim_source_key in ("assertions", "claims") and isinstance(merged.get(claim_source_key), list):
+        merged[claim_source_key] = hydrated
+
+    if not merged.get("document_structure") and idx_data.get("document_structure"):
+        merged["document_structure"] = idx_data["document_structure"]
+    merged["missing_information"] = _merge_missing_info(
+        base_res.get("missing_information"),
+        idx_data.get("missing_information"),
+        draft_meta.get("missing_information"),
+        answers_dict.get("missing_information") if isinstance(answers_dict, dict) else None,
+    )
+    parse_status = idx_data.get("parse_status") or base_res.get("parse_status") or "ok"
+    merged["parse_status"] = parse_status
+    if merged["status"] == "failed" or parse_status == "failed":
+        merged["case_status"] = "failed"
+    elif merged["status"] == "completed":
+        merged["case_status"] = "complete"
+    else:
+        merged["case_status"] = "incomplete"
+
     merged["jsonld_path"] = "nanopubs.jsonld"
     merged["trig_path"] = "nanopubs.trig"
     merged["report_path"] = "nanopubs_report.md"
@@ -1915,13 +2222,15 @@ def cmd_export(args: argparse.Namespace) -> int:
     merged.setdefault("change_records", []).append({
         "step": "export",
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "summary": f"Hydrated & exported {len(hydrated)} nanopubs (status={merged['status']}); synced JSON-LD, TriG, and report.",
+        "summary": f"Hydrated & exported {len(hydrated)} nanopubs (status={merged['status']}, parse_status={parse_status}); synced JSON-LD, TriG, and report.",
     })
     (out_dir / "result.json").write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(json.dumps({
         "ok": True,
         "status": merged["status"],
+        "parse_status": merged["parse_status"],
+        "case_status": merged["case_status"],
         "nanopubs_exported": len(hydrated),
         "candidate_conflicts": len(cand_conflicts),
         "result_path": str(out_dir / "result.json"),

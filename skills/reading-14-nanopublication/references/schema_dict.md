@@ -12,6 +12,12 @@ To stay well below output token limits and guarantee verbatim grounding, write c
       "id": "NP_001",
       "unit_id": "U014",
       "quote_hint": "optional short verbatim substring inside U014",
+      "table_anchor": {
+        "table_id": "Table 2",
+        "row": "KnitNet",
+        "column": "Recovery (%)",
+        "value": "81.2%"
+      },
       "assertion": {
         "subject": "Specific entity/system",
         "predicate": "surface verb",
@@ -62,6 +68,7 @@ Each compiled unit carries `@id` (`urn:nanopub:NP_###_<hash10>`), `id` (`NP_###`
 | `page` / `paragraph_id` / `line_range` | int\|list\|str | Source-native coordinate corresponding strictly to `location_type`. |
 | `section` | string | Anchoring section heading (never `"see_page_context"`). |
 | `figure_table_refs` | list[str] | Explicit anchors extracted/linked (`["Table 2", "Fig. 3a"]`). |
+| `table_anchor` | dict (optional) | Structured table coordinate `{table_id, row, column, value}` verified against source unit text. |
 | `evidence_quote` | string | Exact verbatim quote from `corpus_index.json`, hydrated by `export` and verified verbatim. |
 | `owner` | string | **Attribution Axis:** `"paper_authors"` for direct claims; specific cited author/work (`"Smith et al. (2019)"`) for `"secondary"` claims. |
 | `reported_by` | string | Usually `"paper_authors"`. |
@@ -75,8 +82,9 @@ Each compiled unit carries `@id` (`urn:nanopub:NP_###_<hash10>`), `id` (`NP_###`
 
 ---
 
-## 3. Top-Level `result.json`, RDF Exports & Issue Codes
+## 3. Top-Level `result.json`, Dual Status, Self-Verification & Issue Codes
 
-- **`result.json`**: Preserves `case_id` and every `output_contract` key, `status` (`"in_progress"` after `ingest`, `"partial"` or `"completed"` after `export`), `sources`, `pubinfo` (`pubinfo_list` if multi-paper), `nanopubs`, `jsonld_path`, `trig_path`, `report_path`, `uncertainty`, `change_records`.
+- **`result.json`**: Preserves `case_id` and every `output_contract` key (auto-mirroring `assertions`/`claims` aliases when declared in `output_contract`), `status` (`"in_progress"` after `ingest`, `"partial"` or `"completed"` after `export`), `parse_status` (`"ok"` | `"partial"` | `"failed"`), `case_status` (`"complete"` | `"incomplete"` | `"blocked"` | `"failed"`), `sources`, `pubinfo` (`pubinfo_list` if multi-paper), `document_structure` (`sources[]` with `abstract_preview`, bounded `sections[]`, `tables_and_figures[]`), `nanopubs`, `jsonld_path`, `trig_path`, `report_path`, `uncertainty`, `missing_information`, `verification`, and `change_records`.
+- **`verification` object** (written via `verify_nanopub.py --strict --write-verification`): Contains `verified_at_utc`, `ok`, `strict`, `parse_status`, `case_status`, `nanopub_count`, `anchors_checked`, `anchors_matched`, `anchor_hit_rate`, `table_anchors_checked`, `checks` (`contract_completeness`, `coordinate_grounding`, `verbatim_quote_grounding`, `numeric_grounding`, `attribution_and_evidence`, `table_anchor_consistency`, `rdf_export_sync`, `missing_info_and_status`), `error_count`, `warning_count`, `errors`, `warnings`.
 - **`nanopubs.jsonld`** & **`nanopubs.trig`**: Synchronized W3C JSON-LD and 4-named-graph TriG (`_head`, `_assertion`, `_prov`, `_pubinfo`).
-- **Standard `uncertainty` codes**: `missing_source`, `encrypted_pdf`, `low_text_or_scanned_page`, `ocr_derived`, `ocr_timeout_or_error`, `unreadable_needs_ocr_budget_capped`, `garbled_or_mojibake_text`, `empty_json_material`.
+- **Standard `uncertainty` / `missing_information` codes**: `missing_source`, `encrypted_pdf`, `low_text_or_scanned_page`, `ocr_derived`, `ocr_timeout_or_error`, `unreadable_needs_ocr_budget_capped`, `garbled_or_mojibake_text`, `empty_json_material`.
