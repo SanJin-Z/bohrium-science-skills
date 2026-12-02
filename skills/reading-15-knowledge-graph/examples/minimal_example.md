@@ -2,48 +2,50 @@
 
 > **[ILLUSTRATIVE EXAMPLE ONLY]** All CLI commands, draft JSONs, merge decisions, and query outputs below are **illustrative examples** (not formal case answers).
 
-## 4-Step `kg_tool.py` Workflow
+## 6-Step `kg_tool.py` + `verify_kg.py` Workflow
 
 ```bash
-# Step 1: Ingest JATS manifest + primary/secondary materials + XML formula diff
-python3 /skills/weekly-skill/scripts/kg_tool.py ingest \
+# Step 0-1: Read /input/case.json & task.md, then ingest manifest + primary/secondary materials + scoped XML formula diff
+python3 -B /skills/weekly-skill/scripts/kg_tool.py ingest \
   --case-json /input/case.json \
   --work-dir /app/work \
   --output-dir /app/output
 
-# Step 2-3: Write compact per-paper drafts (kg_S1.json, kg_S2.json), run audit radar, apply decisions
-python3 /skills/weekly-skill/scripts/kg_tool.py merge \
+# Step 2-3: Write compact per-paper drafts (kg_S1.json, kg_S2.json), run audit radar, apply merge decisions
+python3 -B /skills/weekly-skill/scripts/kg_tool.py merge \
   --base /app/work/kg_S1.json \
   --incoming /app/work/kg_S2.json \
   --index /app/work/corpus_index.json \
   --audit
 
-python3 /skills/weekly-skill/scripts/kg_tool.py merge \
+python3 -B /skills/weekly-skill/scripts/kg_tool.py merge \
   --base /app/work/kg_S1.json \
   --incoming /app/work/kg_S2.json \
   --decisions /app/work/merge_decisions.json \
   --index /app/work/corpus_index.json \
   --out /app/output/knowledge_graph.json
 
-# Step 4: Execute >=3 real graph queries, export GraphML + result.json, and verify strictly
-python3 /skills/weekly-skill/scripts/kg_tool.py query \
+# Step 4-5: Execute >=3 real graph queries, export GraphML + result.json, and run self-verifying strict check
+python3 -B /skills/weekly-skill/scripts/kg_tool.py query \
   --kg /app/output/knowledge_graph.json \
   --spec /app/work/queries_spec.json \
   --update-kg
 
-python3 /skills/weekly-skill/scripts/kg_tool.py export \
+python3 -B /skills/weekly-skill/scripts/kg_tool.py export \
   --kg /app/output/knowledge_graph.json \
   --case-json /input/case.json \
+  --index /app/work/corpus_index.json \
   --output-dir /app/output \
   --status completed
 
-python3 /skills/weekly-skill/scripts/verify_kg.py \
+python3 -B /skills/weekly-skill/scripts/verify_kg.py \
   --case-json /input/case.json \
   --index /app/work/corpus_index.json \
   --kg /app/output/knowledge_graph.json \
   --result /app/output/result.json \
   --graphml /app/output/knowledge_graph.graphml \
-  --strict
+  --strict \
+  --write-verification
 ```
 
 ## Reference Dual-Paper Draft + Merge + Query Example `[ILLUSTRATIVE EXAMPLE]`

@@ -44,7 +44,18 @@
                 "paragraph_id": {"type": ["string", "null"]},
                 "page": {"type": ["integer", "null"]},
                 "section": {"type": "string"},
-                "evidence_snippet": {"type": "string", "minLength": 1}
+                "evidence_snippet": {"type": "string", "minLength": 5},
+                "table_anchor": {
+                  "type": "object",
+                  "required": ["table_id", "value"],
+                  "properties": {
+                    "table_id": {"type": "string"},
+                    "row": {"type": "string"},
+                    "column": {"type": "string"},
+                    "value": {"type": "string"},
+                    "unit_id": {"type": "string"}
+                  }
+                }
               }
             }
           }
@@ -62,7 +73,7 @@
           "target": {"type": "string"},
           "relation": {"type": "string"},
           "conditions": {"type": "string"},
-          "attribution": {"type": "string", "enum": ["author_claim", "reported_prior_work"]},
+          "attribution": {"type": "string", "enum": ["author_claim", "reported_prior_work", "uncertain"]},
           "evidence_level": {"type": "string", "enum": ["E1_direct_explicit", "E2_table_or_derived", "E3_secondary_reported", "E4_speculative"]},
           "provenance": {"type": "object", "required": ["source_id", "evidence_snippet"]}
         }
@@ -85,9 +96,16 @@
           "status": {"type": "string", "enum": ["answered", "no_matching_relations_reported"]},
           "matched_node_ids": {"type": "array", "items": {"type": "string"}},
           "matched_edges": {"type": "array"},
+          "total_matched_edges": {"type": "integer"},
+          "truncated": {"type": "boolean"},
           "supporting_evidence": {"type": "array"}
         }
       }
-    }
+    },
+    "parse_status": {"type": "string", "enum": ["ok", "partial", "failed"]},
+    "case_status": {"type": "string", "enum": ["complete", "incomplete", "blocked", "failed"]},
+    "document_structure": {"type": "object"},
+    "missing_information": {"type": "array"},
+    "verification": {"type": "object"}
   }
 }

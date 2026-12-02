@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -125,8 +126,49 @@ OCR_MAX_PAGES = 6
 OCR_PAGE_TIMEOUT_S = 15
 OCR_TOTAL_BUDGET_S = 60.0
 OCR_DPI = 200
+PDFTOTEXT_REPAIR_MAX_PAGES = 10
+PDFTOTEXT_REPAIR_BUDGET_S = 25.0
+HARD_UNREADABLE_ISSUES = {
+    "missing_source",
+    "encrypted_pdf",
+    "garbled_or_mojibake_text",
+    "low_text_or_scanned_page",
+    "unreadable_needs_ocr_budget_capped",
+    "ocr_timeout_or_error",
+    "empty_json_material",
+    "missing_backend",
+}
+NON_PAPER_SKIP_NAMES = {
+    "task.md",
+    "case.json",
+    "result.json",
+    "knowledge_graph.json",
+    "knowledge_graph.graphml",
+    "kg_summary.md",
+    "source_pages.json",
+    "corpus_index.json",
+    "corpus-manifest.json",
+    "existing_kg.json",
+    "base_graph.json",
+    "secondary-publisher.xml",
+    "merge_audit.json",
+    "merge_decisions.json",
+}
+KNOWN_LIST_CONTRACT_KEYS = {
+    "nodes", "edges", "entities", "relations", "relationships", "triples",
+    "queries", "query_results", "sources", "uncertainty", "change_records",
+    "merge_records", "non_merge_records", "homonym_conflicts", "uncertain_relations",
+    "conflicts", "missing_information", "alias_map", "entity_alignment", "alignments",
+}
+KNOWN_DICT_CONTRACT_KEYS = {
+    "knowledge_graph", "graph", "merge_log", "document_structure", "verification",
+}
 CHUNK_CHAR_LIMIT = 28000
 CHUNK_THRESHOLD = 30000
+
+
+def _sanitize_xml_text(s: Any) -> str:
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", str(s or ""))
 
 
 def _plain_text(s: str) -> str:
@@ -403,9 +445,33 @@ def _triage_pdf_page(text: str, page_obj: Any | None = None) -> tuple[str, dict[
     return grade, {"grade": grade, "chars": chars, "alnum_ratio": round(alnum_ratio, 3), "bad_char_rate": round(bad_rate, 4), "img_cov": round(img_cov, 3)}
 
 
-def _parse_xml_formula_index(xml_paths: list[Path]) -> dict[str, dict[str, str]]:
-    """Index JATS XML <p id="..."> elements containing <sup>/<sub>/<inline-formula>/<disp-formula>."""
-    by_pid: dict[str, dict[str, str]] = {}
+def _text_similarity_ok(a: str, b: str) -> bool:
+    na, nb = _norm_match(a), _norm_match(b)
+    if not na or not nb:
+        return False
+    if na == nb or na in nb or nb in na:
+        return True
+    wa = re.findall(r"[a-z0-9\u4e00-\u9fff]+", na)
+    wb = re.findall(r"[a-z0-9\u4e00-\u9fff]+", nb)
+    if not wa or not wb:
+        return False
+    ua, ub = set(wa), set(wb)
+    uni_jacc = len(ua & ub) / max(len(ua | ub), 1)
+    if uni_jacc >= 0.72:
+        return True
+    if len(wa) >= 2 and len(wb) >= 2:
+        ba = {tuple(wa[i : i + 2]) for i in range(len(wa) - 1)}
+        bb = {tuple(wb[i : i + 2]) for i in range(len(wb) - 1)}
+        bi_jacc = len(ba & bb) / max(len(ba | bb), 1)
+        if bi_jacc >= 0.65:
+            return True
+    return False
+
+
+def _parse_xml_formula_index(xml_paths: list[Path]) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, dict[str, str]]]:
+    """Index JATS XML <p id="..."> elements containing <sup>/<sub>/<inline-formula>/<disp-formula> scoped per XML file."""
+    by_file: dict[str, dict[str, dict[str, Any]]] = {}
+    xml_meta: dict[str, dict[str, str]] = {}
 
     def _render_with_markup(el: ET.Element) -> tuple[str, bool, list[str]]:
         parts: list[str] = []
@@ -443,11 +509,22 @@ def _parse_xml_formula_index(xml_paths: list[Path]) -> dict[str, dict[str, str]]
     for xp in xml_paths:
         if not xp.is_file():
             continue
+        xkey = str(xp.resolve())
         try:
             tree = ET.parse(str(xp))
             root = tree.getroot()
         except Exception:
             continue
+        x_doi = ""
+        x_title = ""
+        for elem in root.iter():
+            tag = elem.tag.split("}")[-1].lower()
+            if tag == "article-id" and elem.attrib.get("pub-id-type", "").lower() == "doi" and not x_doi:
+                x_doi = "".join(elem.itertext()).strip()
+            elif tag == "article-title" and not x_title:
+                x_title = " ".join("".join(elem.itertext()).split()).strip()
+        xml_meta[xkey] = {"name": xp.name, "doi": x_doi, "title": x_title}
+        file_map: dict[str, dict[str, Any]] = {}
         for elem in root.iter():
             tag = elem.tag.split("}")[-1].lower()
             if tag != "p":
@@ -459,7 +536,6 @@ def _parse_xml_formula_index(xml_paths: list[Path]) -> dict[str, dict[str, str]]
             plain = " ".join("".join(elem.itertext()).split()).strip()
             rendered_clean = " ".join(rendered.split()).strip()
             note_items: list[str] = []
-            # Capture localized surrounding token context around super/subscripts
             for m in re.finditer(r"([A-Za-z0-9()]+[\^_]\{[^}]+\}(?:[A-Za-z0-9()]*[\^_]\{[^}]+\})*)", rendered_clean):
                 note_items.append(m.group(1))
             for sn in snippets:
@@ -467,19 +543,28 @@ def _parse_xml_formula_index(xml_paths: list[Path]) -> dict[str, dict[str, str]]
                     note_items.append(sn)
             note_items = list(dict.fromkeys(note_items))
             if pid and note_items:
-                by_pid[pid] = {
+                file_map[pid] = {
                     "xml_file": xp.name,
+                    "xml_doi": x_doi,
+                    "xml_title": x_title,
                     "plain": plain,
                     "marked": rendered_clean,
                     "tokens": ", ".join(note_items[:12]),
+                    "token_list": note_items[:12],
                 }
-    return by_pid
+        by_file[xkey] = file_map
+    return by_file, xml_meta
 
 
-def _discover_corpus(case_data: dict[str, Any], base_dir: Path, explicit: Path | None) -> tuple[list[dict[str, Any]], list[Path], Path | None]:
+def _discover_corpus(
+    case_data: dict[str, Any],
+    base_dir: Path,
+    explicit: Path | None,
+) -> tuple[list[dict[str, Any]], list[Path], Path | None, dict[str, list[Path]]]:
     """Discover authoritative paper list without double-counting material.json or duplicate format files."""
     entries: list[dict[str, Any]] = []
     aux_xmls: list[Path] = []
+    xml_by_source: dict[str, list[Path]] = {}
     seen_paths: set[Path] = set()
     seen_ids: set[str] = set()
     existing_kg_path: Path | None = None
@@ -496,6 +581,19 @@ def _discover_corpus(case_data: dict[str, Any], base_dir: Path, explicit: Path |
                 existing_kg_path = base_dir / name
                 break
 
+    has_prim_or_sec = base_dir.is_dir() and ((base_dir / "primary-material.json").is_file() or (base_dir / "secondary-material.json").is_file())
+
+    def _reg_xml(xp: Path, sid_hint: str | None = None) -> None:
+        if not xp.is_file():
+            return
+        rxp = xp.resolve()
+        if rxp not in [x.resolve() for x in aux_xmls]:
+            aux_xmls.append(xp)
+        if sid_hint:
+            xml_by_source.setdefault(sid_hint, [])
+            if rxp not in [x.resolve() for x in xml_by_source[sid_hint]]:
+                xml_by_source[sid_hint].append(xp)
+
     def _add(p: Path, meta: dict[str, Any] | None = None) -> None:
         if not p.is_file():
             return
@@ -504,14 +602,16 @@ def _discover_corpus(case_data: dict[str, Any], base_dir: Path, explicit: Path |
             return
         m = meta or {}
         if p.name == "secondary-publisher.xml" or (p.suffix.lower() == ".xml" and bool(m.get("auxiliary_xml"))):
-            if rp not in [x.resolve() for x in aux_xmls]:
-                aux_xmls.append(p)
+            _reg_xml(p, str(m.get("source_id") or "").strip() or None)
+            return
+        if p.name in NON_PAPER_SKIP_NAMES:
+            return
+        if p.name == "material.json" and (has_prim_or_sec or any(e["path"].name in ("primary-material.json", "secondary-material.json") for e in entries)):
             return
         if rp in seen_paths:
             return
         sid = str(m.get("source_id") or m.get("id") or f"S{len(entries) + 1}").strip()
         doi = str(m.get("doi") or "").strip().lower()
-        # Manifest dedup: same DOI or same source_id means duplicate format representation -> skip!
         dedup_tag = f"doi:{doi}" if doi else f"sid:{sid}"
         if (m.get("from_manifest") and dedup_tag in seen_ids) or (doi and dedup_tag in seen_ids):
             return
@@ -538,7 +638,7 @@ def _discover_corpus(case_data: dict[str, Any], base_dir: Path, explicit: Path |
     if base_dir.is_dir():
         for xp in sorted(base_dir.rglob("*.xml")):
             if xp.name == "secondary-publisher.xml":
-                aux_xmls.append(xp)
+                _reg_xml(xp)
 
     # 1. Authoritative corpus-manifest.json
     manifest_cands: list[Path] = []
@@ -547,6 +647,7 @@ def _discover_corpus(case_data: dict[str, Any], base_dir: Path, explicit: Path |
     if base_dir.is_dir() and (base_dir / "corpus-manifest.json").is_file():
         manifest_cands.append(base_dir / "corpus-manifest.json")
 
+    manifest_loaded = False
     for mp in manifest_cands:
         if mp.is_file():
             try:
@@ -558,37 +659,45 @@ def _discover_corpus(case_data: dict[str, Any], base_dir: Path, explicit: Path |
                 for idx, it in enumerate(items, start=1):
                     if not isinstance(it, dict):
                         continue
+                    sid_it = str(it.get("source_id") or it.get("id") or f"S{idx}").strip()
                     for xmlk in ("xml_path", "publisher_xml", "jats_xml"):
                         xv = it.get(xmlk)
                         if isinstance(xv, str) and xv.strip():
-                            xp = _resolve_path(xv.strip(), mp.parent)
-                            if xp.is_file() and xp.resolve() not in [x.resolve() for x in aux_xmls]:
-                                aux_xmls.append(xp)
-                    for dk in ("file", "path", "material_path", "json_path", "pdf_path", "text_path", "xml_path"):
+                            _reg_xml(_resolve_path(xv.strip(), mp.parent), sid_it)
+                    for dk in ("file", "path", "file_path", "local_path", "material_path", "json_path", "pdf_path", "text_path", "text_file", "content_path", "xml_path"):
                         dv = it.get(dk)
                         if isinstance(dv, str) and dv.strip():
-                            _add(_resolve_path(dv.strip(), mp.parent), {**it, "from_manifest": True, "source_id": it.get("source_id") or it.get("id") or f"S{idx}"})
+                            prev_n = len(entries)
+                            _add(_resolve_path(dv.strip(), mp.parent), {**it, "from_manifest": True, "source_id": sid_it})
+                            if len(entries) > prev_n:
+                                manifest_loaded = True
                             break
             except Exception:
                 pass
 
-    # 2. Explicit paths in case.json
-    for k in ("pdf_path", "input_pdf", "source_path", "text_path", "file_path", "document_path"):
-        v = case_data.get(k)
-        if isinstance(v, str) and v.strip():
-            _add(_resolve_path(v.strip(), base_dir))
-    for lk in ("papers", "documents", "files", "materials", "sources", "inputs", "pdf_paths", "paths"):
-        lv = case_data.get(lk)
-        if isinstance(lv, list):
-            for it in lv:
-                if isinstance(it, str) and it.strip():
-                    _add(_resolve_path(it.strip(), base_dir))
-                elif isinstance(it, dict):
-                    for dk in ("path", "file", "pdf_path", "source_path", "file_path", "text_path", "json_path", "xml_path"):
-                        dv = it.get(dk)
-                        if isinstance(dv, str) and dv.strip():
-                            _add(_resolve_path(dv.strip(), base_dir), it)
-                            break
+    # 2. Explicit paths in case.json (skip paper discovery if corpus-manifest.json already loaded papers!)
+    if not manifest_loaded:
+        for k in ("pdf_path", "input_pdf", "source_path", "text_path", "file_path", "document_path"):
+            v = case_data.get(k)
+            if isinstance(v, str) and v.strip():
+                _add(_resolve_path(v.strip(), base_dir))
+        for lk in ("papers", "documents", "files", "materials", "sources", "inputs", "pdf_paths", "paths"):
+            lv = case_data.get(lk)
+            if isinstance(lv, list):
+                for it in lv:
+                    if isinstance(it, str) and it.strip():
+                        _add(_resolve_path(it.strip(), base_dir))
+                    elif isinstance(it, dict):
+                        sid_it = str(it.get("source_id") or it.get("id") or "").strip() or None
+                        for xmlk in ("xml_path", "publisher_xml", "jats_xml"):
+                            xv = it.get(xmlk)
+                            if isinstance(xv, str) and xv.strip():
+                                _reg_xml(_resolve_path(xv.strip(), base_dir), sid_it)
+                        for dk in ("path", "file", "file_path", "local_path", "material_path", "pdf_path", "source_path", "text_path", "json_path", "xml_path"):
+                            dv = it.get(dk)
+                            if isinstance(dv, str) and dv.strip():
+                                _add(_resolve_path(dv.strip(), base_dir), it)
+                                break
 
     # 3. Fallback directory scan (prefer individual primary/secondary material JSONs over combined material.json)
     if not entries and base_dir.is_dir():
@@ -600,14 +709,9 @@ def _discover_corpus(case_data: dict[str, Any], base_dir: Path, explicit: Path |
             if sec.is_file():
                 _add(sec, {"source_id": "secondary-material"})
         else:
-            skip = {
-                "task.md", "case.json", "result.json", "knowledge_graph.json",
-                "source_pages.json", "corpus_index.json", "corpus-manifest.json",
-                "existing_kg.json", "base_graph.json", "secondary-publisher.xml",
-            }
             for ext in ("*.pdf", "*.json", "*.xml", "*.md", "*.txt"):
                 for p in sorted(base_dir.rglob(ext)):
-                    if p.name not in skip:
+                    if p.name not in NON_PAPER_SKIP_NAMES:
                         _add(p)
 
     # Disambiguate duplicate source_ids
@@ -615,20 +719,65 @@ def _discover_corpus(case_data: dict[str, Any], base_dir: Path, explicit: Path |
     for idx, e in enumerate(entries, start=1):
         sid = e["source_id"]
         if sid in seen_sids:
-            sid = f"S{idx}_{sid}"
-            e["source_id"] = sid
+            new_sid = f"S{idx}_{sid}"
+            if sid in xml_by_source:
+                xml_by_source[new_sid] = xml_by_source.pop(sid)
+            e["source_id"] = new_sid
+            sid = new_sid
         seen_sids.add(sid)
-    return entries, aux_xmls, existing_kg_path
+
+    # Root case.json DOI/title/authors belong strictly to Paper 1 (never copy onto Paper 2+)
+    if entries and isinstance(case_data, dict):
+        root_doi = str(case_data.get("doi") or "").strip()
+        root_title = str(case_data.get("title") or "").strip()
+        root_auth = case_data.get("authors")
+        if isinstance(root_auth, list):
+            root_auth = ", ".join(str(x) for x in root_auth)
+        root_auth = str(root_auth or "").strip()
+        if root_doi or root_title or root_auth:
+            p1_entry = next(
+                (e for e in entries if "primary" in e["source_id"].lower() or "primary" in e["path"].name.lower()),
+                None,
+            )
+            if p1_entry is None and root_doi:
+                p1_entry = next((e for e in entries if e.get("doi", "").strip().lower() == root_doi.lower()), None)
+            if p1_entry is None:
+                cand = entries[0]
+                is_sec = "secondary" in cand["source_id"].lower() or "secondary" in cand["path"].name.lower()
+                doi_conflict = bool(root_doi and cand.get("doi", "").strip() and cand["doi"].strip().lower() != root_doi.lower())
+                if not is_sec and not doi_conflict:
+                    p1_entry = cand
+            if p1_entry is not None:
+                if root_doi and not p1_entry.get("doi"):
+                    p1_entry["doi"] = root_doi
+                if root_title and not p1_entry.get("title"):
+                    p1_entry["title"] = root_title
+                if root_auth and not p1_entry.get("authors"):
+                    p1_entry["authors"] = root_auth
+
+    return entries, aux_xmls, existing_kg_path, xml_by_source
 
 
 def _load_json_material(src: Path, meta: dict[str, Any]) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
     data = json.loads(src.read_text(encoding="utf-8", errors="replace"))
     units: list[dict[str, Any]] = []
 
-    def _push(pid: str | None, sec: str, text: str, idx: int) -> None:
+    def _push(pid: str | None, sec: str, text: str, idx: int, is_table: bool = False, p_sid: str = "") -> None:
         cleaned = _safe_dehyphenate(_normalize_ligatures(text)).strip()
         if cleaned:
-            units.append({"page": None, "paragraph_id": pid or f"para_{idx}", "section": sec or "Body", "text": cleaned, "garbled": False, "grade": "A"})
+            rec: dict[str, Any] = {
+                "page": None,
+                "paragraph_id": pid or f"para_{idx}",
+                "section": sec or "Body",
+                "text": cleaned,
+                "garbled": False,
+                "grade": "A",
+            }
+            if is_table:
+                rec["is_table"] = True
+            if p_sid:
+                rec["p_source_id"] = p_sid
+            units.append(rec)
 
     if isinstance(data, dict):
         if not meta.get("title") and isinstance(data.get("title"), str):
@@ -638,11 +787,21 @@ def _load_json_material(src: Path, meta: dict[str, Any]) -> tuple[list[dict[str,
         if not meta.get("authors") and data.get("authors"):
             a = data["authors"]
             meta["authors"] = ", ".join(str(x) for x in a) if isinstance(a, list) else str(a)
+        abs_val = data.get("abstract")
+        if isinstance(abs_val, str) and abs_val.strip():
+            _push("abstract", "Abstract", abs_val, 0)
         paras = data.get("paragraphs") or data.get("blocks") or []
         if isinstance(paras, list) and paras:
             for idx, it in enumerate(paras, start=1):
                 if isinstance(it, dict):
-                    _push(str(it.get("paragraph_id") or it.get("id") or f"para_{idx}"), str(it.get("section") or it.get("sec") or "Body"), str(it.get("text") or it.get("content") or ""), idx)
+                    _push(
+                        str(it.get("paragraph_id") or it.get("id") or f"para_{idx}"),
+                        str(it.get("section") or it.get("sec") or "Body"),
+                        str(it.get("text") or it.get("content") or ""),
+                        idx,
+                        is_table=bool(it.get("is_table")),
+                        p_sid=str(it.get("source_id") or it.get("paper_id") or "").strip(),
+                    )
                 elif isinstance(it, str):
                     _push(f"para_{idx}", "Body", it, idx)
         elif isinstance(data.get("sections"), list):
@@ -654,13 +813,40 @@ def _load_json_material(src: Path, meta: dict[str, Any]) -> tuple[list[dict[str,
                 for p in sec_obj.get("paragraphs", []):
                     cnt += 1
                     if isinstance(p, dict):
-                        _push(str(p.get("paragraph_id") or p.get("id") or f"para_{cnt}"), stitle, str(p.get("text") or ""), cnt)
+                        _push(
+                            str(p.get("paragraph_id") or p.get("id") or f"para_{cnt}"),
+                            stitle,
+                            str(p.get("text") or ""),
+                            cnt,
+                            is_table=bool(p.get("is_table")),
+                            p_sid=str(p.get("source_id") or p.get("paper_id") or "").strip(),
+                        )
                     elif isinstance(p, str):
                         _push(f"para_{cnt}", stitle, p, cnt)
+        for tbl in (data.get("tables") or []):
+            if isinstance(tbl, dict):
+                t_id = str(tbl.get("paragraph_id") or tbl.get("id") or tbl.get("table_id") or f"tbl_{len(units) + 1}")
+                cap = str(tbl.get("caption") or "").strip()
+                rows = tbl.get("rows") or []
+                row_txt = "\n".join(" | ".join(str(c) for c in r) if isinstance(r, list) else str(r) for r in rows)
+                full_t = f"{t_id}: {cap}\n{row_txt}".strip() if cap else row_txt
+                _push(t_id, str(tbl.get("section") or "Tables"), full_t or str(tbl.get("text") or ""), len(units) + 1, is_table=True)
+        for fig in (data.get("figures") or []):
+            if isinstance(fig, dict):
+                f_id = str(fig.get("paragraph_id") or fig.get("id") or fig.get("figure_id") or f"fig_{len(units) + 1}")
+                cap = str(fig.get("caption") or fig.get("text") or "").strip()
+                if cap:
+                    _push(f_id, str(fig.get("section") or "Figures"), f"{f_id}: {cap}", len(units) + 1)
     elif isinstance(data, list):
         for idx, it in enumerate(data, start=1):
             if isinstance(it, dict):
-                _push(str(it.get("paragraph_id") or it.get("id") or f"para_{idx}"), str(it.get("section") or "Body"), str(it.get("text") or it.get("content") or ""), idx)
+                _push(
+                    str(it.get("paragraph_id") or it.get("id") or f"para_{idx}"),
+                    str(it.get("section") or "Body"),
+                    str(it.get("text") or it.get("content") or ""),
+                    idx,
+                    p_sid=str(it.get("source_id") or it.get("paper_id") or "").strip(),
+                )
     unc = [] if units else [{"page": None, "issue": "empty_json_material", "detail": f"No paragraphs in {src.name}."}]
     return units, "jats_json", unc
 
@@ -698,6 +884,26 @@ def _load_jats_xml(src: Path) -> tuple[list[dict[str, Any]], str, list[dict[str,
                     if st:
                         cur_sec = st
                     break
+        if tag == "table-wrap":
+            tid = elem.attrib.get("id") or elem.attrib.get("{http://www.w3.org/XML/1998/namespace}id") or f"tbl_{len(units) + 1}"
+            lbl = ""
+            cap = ""
+            rows_txt: list[str] = []
+            for ch in elem.iter():
+                ctag = ch.tag.split("}")[-1].lower()
+                if ctag == "label" and not lbl:
+                    lbl = " ".join(_render_elem(ch).split()).strip()
+                elif ctag == "caption" and not cap:
+                    cap = " ".join(_render_elem(ch).split()).strip()
+                elif ctag == "tr":
+                    cells = [" ".join(_render_elem(td).split()).strip() for td in ch if td.tag.split("}")[-1].lower() in ("th", "td")]
+                    if any(cells):
+                        rows_txt.append(" | ".join(cells))
+            t_parts = [p for p in [f"{lbl} {cap}".strip(), "\n".join(rows_txt)] if p]
+            full_t = _safe_dehyphenate(_normalize_ligatures("\n".join(t_parts))).strip()
+            if full_t:
+                units.append({"page": None, "paragraph_id": tid, "section": cur_sec, "text": full_t, "is_table": True, "garbled": False, "grade": "A"})
+            return
         if tag == "p":
             txt = _safe_dehyphenate(_normalize_ligatures(" ".join(_render_elem(elem).split()))).strip()
             if txt:
@@ -767,6 +973,8 @@ def _load_source_pages(entry: dict[str, Any]) -> tuple[list[dict[str, Any]], str
             return [], "fitz", "pdf_page", [{"page": None, "issue": "encrypted_pdf", "detail": f"Encrypted PDF: {src.name}."}], meta_hints
         meta_hints["pdf_metadata"] = {k: str(v).strip() for k, v in (doc.metadata or {}).items() if v}
         has_pdftotext = bool(shutil.which("pdftotext"))
+        repair_used = 0
+        repair_elapsed = 0.0
         tess_langs = _tesseract_langs()
         has_tess = bool(tess_langs)
         ocr_used = 0
@@ -801,9 +1009,12 @@ def _load_source_pages(entry: dict[str, Any]) -> tuple[list[dict[str, Any]], str
             if i == 0:
                 meta_hints["page1_raw_lines"] = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
             grade, tinfo = _triage_pdf_page(cleaned, p)
-            if grade == "B" and has_pdftotext:
+            if grade == "B" and has_pdftotext and repair_used < PDFTOTEXT_REPAIR_MAX_PAGES and repair_elapsed < PDFTOTEXT_REPAIR_BUDGET_S:
+                t_rep = time.monotonic()
                 try:
                     pr = subprocess.run(["pdftotext", "-f", str(pno), "-l", str(pno), "-enc", "UTF-8", str(src), "-"], capture_output=True, text=True, check=False, timeout=8)
+                    repair_elapsed += time.monotonic() - t_rep
+                    repair_used += 1
                     if pr.returncode == 0:
                         alt = _safe_dehyphenate(_normalize_ligatures(pr.stdout or "")).strip()
                         alt_grade, alt_info = _triage_pdf_page(alt, p)
@@ -812,7 +1023,8 @@ def _load_source_pages(entry: dict[str, Any]) -> tuple[list[dict[str, Any]], str
                             grade, tinfo = alt_grade, alt_info
                             tinfo["repaired_via"] = "pdftotext"
                 except Exception:
-                    pass
+                    repair_elapsed += time.monotonic() - t_rep
+                    repair_used += 1
             if grade == "C":
                 if has_tess and ocr_used < OCR_MAX_PAGES and ocr_elapsed < OCR_TOTAL_BUDGET_S:
                     ocr_lang = "chi_sim+eng" if ("chi_sim" in tess_langs and any(CJK_RE.search(prev) for prev in raw_pages[-2:])) else "eng"
@@ -860,8 +1072,11 @@ def _load_source_pages(entry: dict[str, Any]) -> tuple[list[dict[str, Any]], str
         pass
 
     if shutil.which("pdftotext"):
-        proc = subprocess.run(["pdftotext", "-enc", "UTF-8", str(src), "-"], capture_output=True, text=True, check=False)
-        if proc.returncode == 0:
+        try:
+            proc = subprocess.run(["pdftotext", "-enc", "UTF-8", str(src), "-"], capture_output=True, text=True, check=False, timeout=30)
+        except Exception:
+            proc = None
+        if proc is not None and proc.returncode == 0:
             parts = proc.stdout.split("\f")
             if parts and not parts[-1].strip():
                 parts = parts[:-1]
@@ -1021,22 +1236,249 @@ def _segment_pdf_units(pages: list[dict[str, Any]], source_id: str) -> list[dict
     return raw_blocks
 
 
-def _scaffold_contract(case_data: dict[str, Any]) -> dict[str, Any]:
-    res: dict[str, Any] = {}
-    contract = case_data.get("output_contract")
-    if isinstance(contract, dict):
-        for k, v in contract.items():
-            if isinstance(v, dict):
-                res[k] = {}
-            elif isinstance(v, list):
-                res[k] = []
-            elif isinstance(v, bool):
-                res[k] = False
-            elif isinstance(v, (int, float)):
-                res[k] = 0
+def _default_for_key_name(k: str) -> Any:
+    kl = k.strip().lower()
+    if kl in KNOWN_LIST_CONTRACT_KEYS:
+        return []
+    if kl in KNOWN_DICT_CONTRACT_KEYS:
+        return {}
+    return ""
+
+
+def _parse_output_contract(contract: Any) -> dict[str, Any]:
+    """Build an honest scaffold preserving JSON-Schema, list-of-keys, or nested dict contracts."""
+    if isinstance(contract, list):
+        return {str(k): _default_for_key_name(str(k)) for k in contract if isinstance(k, str) and k.strip()}
+    if not isinstance(contract, dict):
+        return {}
+    # JSON-Schema style: {"properties": {...}, "required": [...]}
+    if isinstance(contract.get("properties"), dict):
+        out: dict[str, Any] = {}
+        for k, prop in contract["properties"].items():
+            if isinstance(prop, dict):
+                ptype = str(prop.get("type") or "").lower()
+                if ptype == "array":
+                    out[k] = []
+                elif ptype == "object":
+                    out[k] = _parse_output_contract(prop) if isinstance(prop.get("properties"), dict) else {}
+                elif ptype == "boolean":
+                    out[k] = False
+                elif ptype in ("integer", "number"):
+                    out[k] = 0
+                else:
+                    out[k] = _default_for_key_name(k) if not ptype else ""
             else:
-                res[k] = ""
+                out[k] = _default_for_key_name(k)
+        for rk in contract.get("required", []):
+            if isinstance(rk, str) and rk not in out:
+                out[rk] = _default_for_key_name(rk)
+        return out
+    # Recursive dict template
+    res: dict[str, Any] = {}
+    for k, v in contract.items():
+        if isinstance(v, dict):
+            # Leaf schema descriptor {type, description}
+            if set(v.keys()) <= {"type", "description", "required", "items", "enum", "default"} and "type" in v:
+                vt = str(v.get("type") or "").lower()
+                res[k] = [] if vt == "array" else ({} if vt == "object" else (False if vt == "boolean" else (0 if vt in ("integer", "number") else "")))
+            elif isinstance(v.get("properties"), dict):
+                res[k] = _parse_output_contract(v)
+            else:
+                res[k] = _parse_output_contract(v)
+        elif isinstance(v, list):
+            res[k] = []
+        elif isinstance(v, bool):
+            res[k] = False
+        elif isinstance(v, (int, float)):
+            res[k] = 0
+        else:
+            res[k] = ""
     return res
+
+
+def _scaffold_contract(case_data: dict[str, Any]) -> dict[str, Any]:
+    return _parse_output_contract(case_data.get("output_contract"))
+
+
+def _format_coord(u: dict[str, Any]) -> str:
+    loc_type = u.get("location_type")
+    if loc_type == "pdf_page":
+        return f"p.{u.get('page', '?')}"
+    if loc_type == "paragraph_id":
+        return f"para:{u.get('paragraph_id', '?')}"
+    lr = u.get("line_range")
+    if isinstance(lr, list) and len(lr) >= 2:
+        return f"L{lr[0]}-L{lr[-1]}"
+    return str(u.get("paragraph_id") or "doc")
+
+
+def _compute_parse_status(
+    source_records: list[dict[str, Any]],
+    all_units: list[dict[str, Any]],
+    all_uncertainty: list[dict[str, Any]],
+) -> tuple[str, dict[str, str]]:
+    per_source: dict[str, str] = {}
+    for sr in source_records:
+        sid = str(sr.get("source_id") or "")
+        readable_cnt = sum(
+            1
+            for u in all_units
+            if u.get("source_id") == sid
+            and not u.get("is_reference")
+            and not u.get("garbled")
+            and len(str(u.get("text", "")).strip()) >= 10
+        )
+        hard_uncs = [
+            u for u in all_uncertainty
+            if u.get("source_id") == sid and u.get("issue") in HARD_UNREADABLE_ISSUES
+        ]
+        if readable_cnt == 0 or sr.get("backend") == "none":
+            per_source[sid] = "failed"
+        elif hard_uncs:
+            per_source[sid] = "partial"
+        else:
+            per_source[sid] = "ok"
+    if not per_source or all(st == "failed" for st in per_source.values()):
+        overall = "failed"
+    elif any(st in ("partial", "failed") for st in per_source.values()):
+        overall = "partial"
+    else:
+        overall = "ok"
+    return overall, per_source
+
+
+def _build_document_structure(
+    source_records: list[dict[str, Any]],
+    paper_meta: dict[str, dict[str, Any]],
+    all_units: list[dict[str, Any]],
+    per_source_ps: dict[str, str],
+) -> dict[str, Any]:
+    out_sources: list[dict[str, Any]] = []
+    for sr in source_records:
+        sid = str(sr.get("source_id") or "")
+        pm = paper_meta.get(sid, {})
+        src_units = [u for u in all_units if u.get("source_id") == sid and not u.get("is_reference")]
+        abs_unit = next(
+            (u for u in src_units if re.search(r"abstract|opening|摘要", str(u.get("section", "")), re.I)),
+            src_units[0] if src_units else None,
+        )
+        abstract_preview = (abs_unit.get("text", "")[:500] if abs_unit else "")
+
+        sec_order: list[str] = []
+        sec_map: dict[str, list[dict[str, Any]]] = {}
+        for u in src_units:
+            sec = str(u.get("section") or "Body")
+            if sec not in sec_map:
+                if len(sec_order) >= 60:
+                    continue
+                sec_order.append(sec)
+                sec_map[sec] = []
+            sec_map[sec].append(u)
+
+        sections_list: list[dict[str, Any]] = []
+        for sec in sec_order:
+            su = sec_map[sec]
+            c_first = _format_coord(su[0])
+            c_last = _format_coord(su[-1])
+            coord_range = c_first if c_first == c_last else f"{c_first}..{c_last}"
+            sections_list.append({
+                "section": sec,
+                "coord_range": coord_range,
+                "unit_count": len(su),
+                "first_unit_id": su[0]["unit_id"],
+                "last_unit_id": su[-1]["unit_id"],
+            })
+
+        tables_and_figures: list[dict[str, Any]] = []
+        seen_refs: set[str] = set()
+        for u in src_units:
+            for ref in u.get("figure_table_refs", []):
+                ref_key = f"{sid}:{ref}"
+                if ref_key in seen_refs or len(tables_and_figures) >= 60:
+                    continue
+                seen_refs.add(ref_key)
+                tables_and_figures.append({
+                    "ref": ref,
+                    "unit_id": u["unit_id"],
+                    "coord": _format_coord(u),
+                    "caption_preview": u.get("text", "")[:140],
+                })
+            if u.get("is_table") and len(tables_and_figures) < 60:
+                t_ref = str(u.get("paragraph_id") or u["unit_id"])
+                ref_key = f"{sid}:TBL:{t_ref}"
+                if ref_key not in seen_refs:
+                    seen_refs.add(ref_key)
+                    tables_and_figures.append({
+                        "ref": t_ref,
+                        "unit_id": u["unit_id"],
+                        "coord": _format_coord(u),
+                        "caption_preview": u.get("text", "")[:140],
+                    })
+
+        xml_units_all = [
+            {
+                "unit_id": u["unit_id"],
+                "paragraph_id": u.get("paragraph_id"),
+                "tokens": ", ".join(u.get("xml_formula_tokens", []))[:180],
+            }
+            for u in src_units
+            if u.get("xml_formula_note")
+        ]
+        out_sources.append({
+            "source_id": sid,
+            "title": pm.get("title", ""),
+            "authors": pm.get("authors", ""),
+            "doi": pm.get("doi", "unknown"),
+            "identifier": pm.get("identifier", ""),
+            "location_type": pm.get("location_type", ""),
+            "parse_status": per_source_ps.get(sid, "ok"),
+            "abstract_preview": abstract_preview,
+            "sections": sections_list,
+            "tables_and_figures": tables_and_figures,
+            "xml_formula_unit_count": len(xml_units_all),
+            "xml_formula_units": xml_units_all[:50],
+        })
+    return {"source_count": len(out_sources), "sources": out_sources}
+
+
+def _build_missing_information(all_uncertainty: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for u in all_uncertainty:
+        issue = str(u.get("issue") or "")
+        if issue not in HARD_UNREADABLE_ISSUES:
+            continue
+        scope = "source_corpus" if issue in ("missing_source", "encrypted_pdf", "empty_json_material", "missing_backend") else "page_or_section_content"
+        loc = f"p.{u['page']}" if u.get("page") is not None else "document"
+        rec = {
+            "field_or_scope": scope,
+            "source_id": str(u.get("source_id") or "S1"),
+            "location": loc,
+            "reason": str(u.get("detail") or issue),
+            "issue_code": issue,
+        }
+        sig = json.dumps(rec, sort_keys=True, ensure_ascii=False)
+        if sig not in seen:
+            seen.add(sig)
+            items.append(rec)
+    return items
+
+
+def _merge_missing_info(*lists: Any) -> list[dict[str, Any]]:
+    merged_list: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for lst in lists:
+        if not isinstance(lst, list):
+            continue
+        for item in lst:
+            sig = json.dumps(item, sort_keys=True, ensure_ascii=False) if isinstance(item, dict) else str(item)
+            if sig not in seen:
+                seen.add(sig)
+                if isinstance(item, dict):
+                    merged_list.append(item)
+                elif str(item).strip():
+                    merged_list.append({"field_or_scope": "reported", "reason": str(item).strip()})
+    return merged_list
 
 
 def _build_paper_meta(entry: dict[str, Any], pages: list[dict[str, Any]], loc_type: str, backend: str, meta_hints: dict[str, Any]) -> dict[str, Any]:
@@ -1071,32 +1513,82 @@ def _build_paper_meta(entry: dict[str, Any], pages: list[dict[str, Any]], loc_ty
     }
 
 
+def _select_xml_maps_for_source(
+    sid: str,
+    entry: dict[str, Any],
+    pm: dict[str, Any],
+    entries_count: int,
+    first_sid: str,
+    aux_xmls: list[Path],
+    xml_by_source: dict[str, list[Path]],
+    xml_by_file: dict[str, dict[str, dict[str, Any]]],
+    xml_meta: dict[str, dict[str, str]],
+) -> list[dict[str, dict[str, Any]]]:
+    explicit_xmls = xml_by_source.get(sid, [])
+    if explicit_xmls:
+        return [xml_by_file[str(xp.resolve())] for xp in explicit_xmls if str(xp.resolve()) in xml_by_file]
+
+    src_doi = str(pm.get("doi") or "").strip().lower()
+    is_primary_like = ("primary" in sid.lower() or "primary" in entry["path"].name.lower() or (entries_count >= 2 and sid == first_sid))
+    selected: list[dict[str, dict[str, Any]]] = []
+    for xp in aux_xmls:
+        xkey = str(xp.resolve())
+        if xkey not in xml_by_file:
+            continue
+        xm = xml_meta.get(xkey, {})
+        x_doi = str(xm.get("doi") or "").strip().lower()
+        if src_doi and src_doi != "unknown" and x_doi:
+            if src_doi != x_doi:
+                continue
+        if xp.name == "secondary-publisher.xml" and is_primary_like:
+            continue
+        selected.append(xml_by_file[xkey])
+    return selected
+
+
 def cmd_ingest(args: argparse.Namespace) -> int:
     args.work_dir.mkdir(parents=True, exist_ok=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     case_data: dict[str, Any] = json.loads(args.case_json.read_text(encoding="utf-8")) if args.case_json.is_file() else {}
     base_dir = args.case_json.parent if args.case_json else Path(".")
 
-    sources, aux_xmls, existing_kg_path = _discover_corpus(case_data, base_dir, args.input)
+    sources, aux_xmls, existing_kg_path, xml_by_source = _discover_corpus(case_data, base_dir, args.input)
     if not sources:
         res = _scaffold_contract(case_data)
         res["case_id"] = case_data.get("case_id", res.get("case_id", ""))
         res["status"] = "failed"
+        res["parse_status"] = "failed"
+        res["case_status"] = "failed"
         res["sources"] = []
         res.setdefault("nodes", [])
         res.setdefault("edges", [])
         res.setdefault("queries", [])
+        if "document_structure" in res:
+            res["document_structure"] = {"source_count": 0, "sources": []}
         res["uncertainty"] = [{"page": None, "issue": "missing_source", "detail": "No valid input paper/material found."}]
+        res["missing_information"] = _build_missing_information(res["uncertainty"])
         res["change_records"] = [{"step": "ingest", "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "summary": "No source file found."}]
         (args.output_dir / "result.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(json.dumps({"ok": False, "status": "failed", "issue": "missing_source"}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": False, "status": "failed", "parse_status": "failed", "case_status": "failed", "issue": "missing_source"}, ensure_ascii=False, indent=2))
         return 1
 
-    xml_formula_index = _parse_xml_formula_index(aux_xmls)
+    xml_by_file, xml_meta = _parse_xml_formula_index(aux_xmls)
     existing_nodes_preview: list[dict[str, Any]] = []
+    existing_kg_source_ids: set[str] = set()
     if existing_kg_path and existing_kg_path.is_file():
         try:
             ekg = json.loads(existing_kg_path.read_text(encoding="utf-8"))
+            for sr in ekg.get("sources", []):
+                if isinstance(sr, dict) and sr.get("source_id"):
+                    existing_kg_source_ids.add(str(sr["source_id"]))
+            for n in ekg.get("nodes", []):
+                for pr in n.get("provenance", []):
+                    if isinstance(pr, dict) and pr.get("source_id"):
+                        existing_kg_source_ids.add(str(pr["source_id"]))
+            for e in ekg.get("edges", []):
+                pr = e.get("provenance")
+                if isinstance(pr, dict) and pr.get("source_id"):
+                    existing_kg_source_ids.add(str(pr["source_id"]))
             existing_nodes_preview = [
                 {"id": n.get("id"), "label": n.get("label"), "entity_type": n.get("entity_type"), "aliases": n.get("aliases", [])}
                 for n in ekg.get("nodes", [])
@@ -1111,13 +1603,14 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     paper_meta: dict[str, dict[str, Any]] = {}
     unit_counter = 0
     xml_notes_attached = 0
+    first_sid = sources[0]["source_id"] if sources else ""
 
     for entry in sources:
         sid = entry["source_id"]
         pages, backend, loc_type, unc, meta_hints = _load_source_pages(entry)
         for p in pages:
             p["source"] = entry["path"].name
-            p["source_id"] = sid
+            p["source_id"] = str(p.get("p_source_id") or sid)
         for u in unc:
             u_rec = dict(u)
             u_rec["source"] = entry["path"].name
@@ -1126,6 +1619,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
         pm = _build_paper_meta(entry, pages, loc_type, backend, meta_hints)
         paper_meta[sid] = pm
+        scoped_xml_maps = _select_xml_maps_for_source(sid, entry, pm, len(sources), first_sid, aux_xmls, xml_by_source, xml_by_file, xml_meta)
 
         if loc_type == "pdf_page":
             raw_blocks = _segment_pdf_units(pages, sid)
@@ -1135,19 +1629,27 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 txt = p.get("text", "")
                 sec = str(p.get("section", "Body"))
                 pid = p.get("paragraph_id")
+                p_sid = str(p.get("source_id") or sid)
                 xml_note = ""
-                if pid and pid in xml_formula_index:
-                    xinfo = xml_formula_index[pid]
-                    if " ".join(txt.split()) != " ".join(xinfo["marked"].split()):
-                        xml_note = f"XML preserves formula/sub-superscripts for {pid}: {xinfo['tokens']}"
-                        xml_notes_attached += 1
+                xml_tokens: list[str] = []
+                if pid:
+                    for xmap in scoped_xml_maps:
+                        if pid in xmap:
+                            xinfo = xmap[pid]
+                            if _text_similarity_ok(txt, xinfo["plain"]) and " ".join(txt.split()) != " ".join(xinfo["marked"].split()):
+                                xml_note = f"XML preserves formula/sub-superscripts for {pid}: {xinfo['tokens']}"
+                                xml_tokens = list(xinfo.get("token_list") or [])
+                                xml_notes_attached += 1
+                                break
                 raw_blocks.append({
-                    "source_id": sid, "location_type": loc_type, "page": None,
+                    "source_id": p_sid, "location_type": loc_type, "page": None,
                     "paragraph_id": pid, "line_range": p.get("line_range"),
-                    "section": sec, "is_table": _is_table_block(txt),
+                    "section": sec, "is_table": bool(p.get("is_table")) or _is_table_block(txt),
                     "is_reference": bool(NON_CONTENT_SECTION_RE.search(sec)),
                     "figure_table_refs": sorted(set(FIG_TABLE_RE.findall(txt))),
-                    "xml_formula_note": xml_note or None, "text": txt,
+                    "xml_formula_note": xml_note or None,
+                    "xml_formula_tokens": xml_tokens,
+                    "text": txt,
                 })
 
         for blk in raw_blocks:
@@ -1162,11 +1664,21 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             "units": sum(1 for u in raw_blocks if not u.get("is_reference")),
         })
 
+    parse_status, per_source_ps = _compute_parse_status(source_records, all_units, all_uncertainty)
+    doc_structure = _build_document_structure(source_records, paper_meta, all_units, per_source_ps)
+    missing_info = _build_missing_information(all_uncertainty)
+    indexed_source_ids = sorted({sr["source_id"] for sr in source_records if sr.get("source_id")})
+
     corpus_index = {
-        "schema_version": "2.0",
+        "schema_version": "3.0",
         "case_id": case_data.get("case_id", ""),
+        "parse_status": parse_status,
+        "indexed_source_ids": indexed_source_ids,
+        "existing_kg_source_ids": sorted(existing_kg_source_ids),
         "sources": source_records,
         "paper_meta": paper_meta,
+        "document_structure": doc_structure,
+        "missing_information": missing_info,
         "auxiliary_xmls": [str(x) for x in aux_xmls],
         "existing_kg_path": str(existing_kg_path) if existing_kg_path else None,
         "pages": all_pages_compat,
@@ -1178,24 +1690,34 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     # Build reading_pack.md
     extra_payload = {k: v for k, v in case_data.items() if k not in KNOWN_PATH_KEYS}
     contract = case_data.get("output_contract")
-    contract_desc = {k: type(v).__name__ for k, v in contract.items()} if isinstance(contract, dict) else {}
+    if isinstance(contract, dict):
+        contract_desc: Any = {k: (type(v).__name__ if not isinstance(v, dict) else list(v.keys())[:10]) for k, v in contract.items()}
+    elif isinstance(contract, list):
+        contract_desc = contract
+    else:
+        contract_desc = {}
+    sec_counts = {s["source_id"]: len(s.get("sections", [])) for s in doc_structure.get("sources", [])}
 
     hdr = [
         "# Knowledge Graph Reading Pack & Task Brief",
         "",
         "## Output Contract & Task Brief",
         f"- `case_id`: `{case_data.get('case_id', '')}`",
+        f"- `parse_status`: `{parse_status}` (note: `case_status` stays incomplete until verified `--strict --write-verification` passes)",
         f"- `output_contract` fields: `{json.dumps(contract_desc, ensure_ascii=False)}`",
+        f"- `document_structure` section counts: `{json.dumps(sec_counts, ensure_ascii=False)}`",
         f"- Task payload: `{json.dumps(extra_payload, ensure_ascii=False)[:2500]}`" if extra_payload else "- Mode: Construct grounded scientific KG + >=3 real queries + preserve cross-paper non-merge boundaries.",
         "",
         "## Isolated Per-Paper Manifest & Metadata (NEVER cross-contaminate Paper 1 DOI/authors onto Paper 2)",
     ]
     for sr in source_records:
         hdr.append(
-            f"- **{sr['source_id']}** (`{sr['name']}` | `location_type={sr['location_type']}` | `doi={sr['doi']}` | `title={sr['title']}` | `authors={sr['authors']}` | active_units={sr['units']})"
+            f"- **{sr['source_id']}** (`{sr['name']}` | `location_type={sr['location_type']}` | `parse_status={per_source_ps.get(sr['source_id'], 'ok')}` | `doi={sr['doi']}` | `title={sr['title']}` | `authors={sr['authors']}` | active_units={sr['units']})"
         )
     if aux_xmls:
         hdr.append(f"- Auxiliary XML formula diff applied from: `{[x.name for x in aux_xmls]}` ({xml_notes_attached} paragraph(s) annotated with `[XML_FORMULA_NOTE]`).")
+    if missing_info:
+        hdr.append(f"- `missing_information` detected at ingest: `{len(missing_info)}` item(s) — preserve and expand in final `result.json`.")
     if existing_nodes_preview:
         hdr += ["", f"## Existing KG Node Registry ({existing_kg_path.name}; MUST preserve IDs in merge)"]
         for en in existing_nodes_preview[:40]:
@@ -1213,23 +1735,28 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 
     full_body = "\n".join(body_lines)
     pack_path = args.work_dir / "reading_pack.md"
+    cdir = args.work_dir / "chunks"
+    if cdir.is_dir():
+        for old_ch in cdir.glob("chunk_*.md"):
+            old_ch.unlink(missing_ok=True)
     chunk_files: list[str] = []
     if len(full_body) <= CHUNK_THRESHOLD:
         pack_path.write_text("\n".join(hdr) + "\n\n## Content Units\n\n" + full_body, encoding="utf-8")
     else:
-        cdir = args.work_dir / "chunks"
         cdir.mkdir(parents=True, exist_ok=True)
-        cur_chunk, cur_chars, cidx, cmetas, fuid, luid, csecs = [], 0, 1, [], "", "", []
+        cur_chunk, cur_chars, cidx, cmetas, fuid, luid, csecs, csid = [], 0, 1, [], "", "", [], ""
         for u, estr in zip(active_units, body_lines):
-            if cur_chars + len(estr) > CHUNK_CHAR_LIMIT and cur_chunk:
+            usid = str(u.get("source_id") or "")
+            if cur_chunk and (cur_chars + len(estr) > CHUNK_CHAR_LIMIT or (csid and usid != csid)):
                 cp = cdir / f"chunk_{cidx:02d}.md"
                 cp.write_text("\n".join(cur_chunk), encoding="utf-8")
                 chunk_files.append(str(cp))
-                cmetas.append(f"- `chunks/chunk_{cidx:02d}.md` ({fuid}..{luid}, ~{cur_chars} chars): sections={list(dict.fromkeys(csecs))[:8]}")
+                cmetas.append(f"- `chunks/chunk_{cidx:02d}.md` (`{csid}`, {fuid}..{luid}, ~{cur_chars} chars): sections={list(dict.fromkeys(csecs))[:8]}")
                 cidx += 1
-                cur_chunk, cur_chars, fuid, luid, csecs = [], 0, "", "", []
+                cur_chunk, cur_chars, fuid, luid, csecs, csid = [], 0, "", "", [], ""
             if not fuid:
                 fuid = u["unit_id"]
+                csid = usid
             luid = u["unit_id"]
             csecs.append(u["section"])
             cur_chunk.append(estr)
@@ -1238,30 +1765,40 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             cp = cdir / f"chunk_{cidx:02d}.md"
             cp.write_text("\n".join(cur_chunk), encoding="utf-8")
             chunk_files.append(str(cp))
-            cmetas.append(f"- `chunks/chunk_{cidx:02d}.md` ({fuid}..{luid}, ~{cur_chars} chars): sections={list(dict.fromkeys(csecs))[:8]}")
+            cmetas.append(f"- `chunks/chunk_{cidx:02d}.md` (`{csid}`, {fuid}..{luid}, ~{cur_chars} chars): sections={list(dict.fromkeys(csecs))[:8]}")
         pack_path.write_text("\n".join(hdr) + "\n\n## Reading Chunks\n" + "\n".join(cmetas) + "\n", encoding="utf-8")
 
     active_count = sum(1 for u in active_units if not u.get("garbled"))
     encrypted_only = any(u.get("issue") == "encrypted_pdf" for u in all_uncertainty) and active_count == 0
-    init_status = "partial" if (encrypted_only or active_count == 0) else "in_progress"
+    all_unreadable = active_count == 0
+    init_status = "partial" if (encrypted_only or all_unreadable) else "in_progress"
+    init_case_status = "blocked" if all_unreadable else "incomplete"
 
     res = _scaffold_contract(case_data)
     res["case_id"] = case_data.get("case_id", res.get("case_id", ""))
     res["status"] = init_status
+    res["parse_status"] = parse_status
+    res["case_status"] = init_case_status
     res["sources"] = source_records
     res.setdefault("nodes", [])
     res.setdefault("edges", [])
     res.setdefault("queries", [])
+    if "document_structure" in res:
+        res["document_structure"] = doc_structure
     res["uncertainty"] = all_uncertainty
-    res["change_records"] = [{"step": "ingest", "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "summary": f"Ingested {len(sources)} paper(s), {active_count} active unit(s), {xml_notes_attached} XML formula note(s); status={init_status!r}."}]
+    res["missing_information"] = missing_info
+    res["change_records"] = [{"step": "ingest", "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "summary": f"Ingested {len(sources)} paper(s), {active_count} active unit(s), {xml_notes_attached} XML formula note(s); status={init_status!r}, parse_status={parse_status!r}."}]
     (args.output_dir / "result.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(json.dumps({
         "ok": True,
         "status": init_status,
+        "parse_status": parse_status,
+        "case_status": init_case_status,
         "papers": len(sources),
         "active_units": active_count,
         "xml_formula_notes": xml_notes_attached,
+        "missing_information_count": len(missing_info),
         "existing_kg": str(existing_kg_path) if existing_kg_path else None,
         "index_path": str(index_path),
         "reading_pack": str(pack_path),
@@ -1318,28 +1855,82 @@ def cmd_locate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _align_snippet(hint: str, full_text: str) -> str:
+def _score_text_overlap(q_text: str, u_text: str) -> float:
+    nq = _norm_match(q_text)
+    nu = _norm_match(u_text)
+    if not nq or not nu:
+        return 0.0
+    if nq in nu:
+        return 100.0
+    q_toks = set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", nq))
+    u_toks = set(re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", nu))
+    if not q_toks:
+        return 0.0
+    q_nums = set(re.findall(r"\d+(?:\.\d+)?%?", nq))
+    u_nums = set(re.findall(r"\d+(?:\.\d+)?%?", nu))
+    tok_sc = len(q_toks & u_toks) / max(len(q_toks), 1)
+    num_sc = (len(q_nums & u_nums) / max(len(q_nums), 1)) if q_nums else 0.0
+    return tok_sc * 0.75 + num_sc * 0.25
+
+
+def _align_snippet(hint: str, full_text: str) -> tuple[str, bool]:
     if not hint or not hint.strip():
-        return full_text[:320]
+        return full_text[:320], False
     if hint in full_text:
-        return hint
+        return hint, False
     nh = _norm_match(hint)
     if nh in _norm_match(full_text):
         sents = re.split(r"(?<=[.!?。！？])\s+", full_text)
         for s in sents:
             if nh in _norm_match(s):
-                return s.strip()
-        return full_text if len(full_text) <= 500 else hint
-    return hint
+                return s.strip(), False
+        return (full_text if len(full_text) <= 500 else hint), False
+    # Smart snap to highest-overlap sentence or 2-sentence window on minor LLM quote drift
+    sents = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", full_text) if s.strip()]
+    if sents:
+        cands = list(sents)
+        for i in range(len(sents) - 1):
+            cands.append(f"{sents[i]} {sents[i + 1]}")
+        best_sc = 0.0
+        best_cand = ""
+        for c in cands:
+            sc = _score_text_overlap(hint, c)
+            if sc > best_sc:
+                best_sc = sc
+                best_cand = c
+        if best_sc >= 0.45 and best_cand:
+            return best_cand[:500], True
+    return hint, False
 
 
-def _hydrate_prov(raw: dict[str, Any], unit_map: dict[str, dict[str, Any]], paper_meta: dict[str, Any], fallback_sid: str = "") -> dict[str, Any]:
+def _normalize_table_anchor(raw_ta: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_ta, dict):
+        return None
+    if not any(str(raw_ta.get(k, "")).strip() for k in ("table_id", "row", "column", "value")):
+        return None
+    ta = dict(raw_ta)
+    for tk in ("table_id", "row", "column", "value", "unit_id"):
+        if tk in ta and ta[tk] is not None:
+            ta[tk] = str(ta[tk]).strip()
+    return ta
+
+
+def _hydrate_prov(
+    raw: dict[str, Any],
+    unit_map: dict[str, dict[str, Any]],
+    paper_meta: dict[str, Any],
+    fallback_sid: str = "",
+    snapped_log: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     p_in = raw.get("provenance") if isinstance(raw.get("provenance"), dict) else raw
     uid = str(raw.get("unit_id") or p_in.get("unit_id") or "").strip()
     hint = str(raw.get("quote_hint") or p_in.get("quote_hint") or p_in.get("evidence_snippet") or raw.get("evidence_snippet") or "").strip()
+    ta = _normalize_table_anchor(raw.get("table_anchor") or p_in.get("table_anchor"))
     if uid and uid in unit_map:
         u = unit_map[uid]
-        snip = _align_snippet(hint, u["text"])
+        snip, snapped = _align_snippet(hint, u["text"])
+        if snapped and snapped_log is not None:
+            snapped_log.append({"unit_id": uid, "source_id": u["source_id"], "original_hint": hint[:120], "snapped_snippet": snip[:160]})
         prov: dict[str, Any] = {
             "unit_id": uid,
             "source_id": u["source_id"],
@@ -1354,6 +1945,8 @@ def _hydrate_prov(raw: dict[str, Any], unit_map: dict[str, dict[str, Any]], pape
         else:
             prov["line_range"] = u.get("line_range")
             prov["paragraph_id"] = u.get("paragraph_id")
+        if ta:
+            prov["table_anchor"] = ta
         return prov
 
     sid = str(p_in.get("source_id") or p_in.get("paper_id") or fallback_sid or "S1")
@@ -1366,6 +1959,8 @@ def _hydrate_prov(raw: dict[str, Any], unit_map: dict[str, dict[str, Any]], pape
     else:
         prov["line_range"] = p_in.get("line_range")
         prov["paragraph_id"] = p_in.get("paragraph_id")
+    if ta:
+        prov["table_anchor"] = ta
     return prov
 
 
@@ -1377,6 +1972,67 @@ def _acronym_sig(text: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _extract_ref_tokens(items: Any) -> list[str]:
+    out: list[str] = []
+    if not isinstance(items, list):
+        return out
+    for x in items:
+        if isinstance(x, dict):
+            for k in ("id", "node_id", "label"):
+                v = str(x.get(k) or "").strip()
+                if v:
+                    out.append(v)
+        else:
+            v = str(x).strip()
+            if v:
+                out.append(v)
+    return list(dict.fromkeys(out))
+
+
+def _suggest_units_for_missing(
+    item: dict[str, Any],
+    bad_uid: str,
+    unit_map: dict[str, dict[str, Any]],
+    source_hint: str = "",
+) -> list[dict[str, Any]]:
+    p_in = item.get("provenance") if isinstance(item.get("provenance"), dict) else item
+    q_text = " ".join(
+        str(x or "")
+        for x in (
+            item.get("quote_hint"),
+            p_in.get("quote_hint"),
+            p_in.get("evidence_snippet"),
+            item.get("evidence_snippet"),
+            item.get("label"),
+            item.get("conditions"),
+        )
+    ).strip()
+    bad_num_m = re.search(r"(\d+)", str(bad_uid))
+    bad_num = int(bad_num_m.group(1)) if bad_num_m else 0
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for u in unit_map.values():
+        if u.get("is_reference"):
+            continue
+        sc = _score_text_overlap(q_text, u.get("text", "")) if q_text else 0.0
+        if source_hint and u.get("source_id") == source_hint:
+            sc += 0.2
+        u_num_m = re.search(r"(\d+)", str(u.get("unit_id", "")))
+        u_num = int(u_num_m.group(1)) if u_num_m else 0
+        dist_bonus = 0.25 / (1.0 + abs(u_num - bad_num)) if bad_num_m else 0.0
+        scored.append((sc + dist_bonus, u))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [
+        {
+            "unit_id": u["unit_id"],
+            "source_id": u.get("source_id", ""),
+            "coord": _format_coord(u),
+            "section": u.get("section", ""),
+            "preview": u.get("text", "")[:90],
+        }
+        for _, u in scored[:3]
+    ]
+
+
 def cmd_merge(args: argparse.Namespace) -> int:
     idx_data = json.loads(args.index.read_text(encoding="utf-8")) if args.index and args.index.is_file() else {}
     unit_map = {u["unit_id"]: u for u in idx_data.get("units", []) if "unit_id" in u}
@@ -1386,10 +2042,61 @@ def cmd_merge(args: argparse.Namespace) -> int:
     incoming_list = [json.loads(p.read_text(encoding="utf-8")) for p in (args.incoming or []) if p.is_file()]
     decisions = json.loads(args.decisions.read_text(encoding="utf-8")) if args.decisions and args.decisions.is_file() else {}
 
+    base_sid = str(base_data.get("source_id") or "")
+    all_drafts: list[tuple[str, dict[str, Any]]] = []
+    if base_data and any(not re.fullmatch(r"N_\d{3,}", str(n.get("id", ""))) for n in base_data.get("nodes", [])):
+        all_drafts.append((base_sid or "S1", base_data))
+    for i, inc in enumerate(incoming_list, start=2):
+        all_drafts.append((str(inc.get("source_id") or f"S{i}"), inc))
+
+    # Fail-fast validation on unknown unit_ids in incoming/unhydrated drafts with top-3 suggestions
+    if unit_map:
+        missing_units: list[str] = []
+        suggestions: dict[str, list[dict[str, Any]]] = {}
+        for d_sid, draft in all_drafts:
+            for idx_n, n in enumerate(draft.get("nodes", []), start=1):
+                nid_lbl = str(n.get("id") or n.get("label") or f"{d_sid}_N{idx_n}")
+                provs_chk = n.get("provenance") if isinstance(n.get("provenance"), list) else [n]
+                for pr in provs_chk:
+                    if not isinstance(pr, dict):
+                        continue
+                    uid_c = str(pr.get("unit_id") or n.get("unit_id") or "").strip()
+                    if uid_c and uid_c not in unit_map:
+                        ek = f"{nid_lbl}:{uid_c}"
+                        missing_units.append(ek)
+                        suggestions[ek] = _suggest_units_for_missing(n, uid_c, unit_map, d_sid)
+                    ta_c = pr.get("table_anchor") or n.get("table_anchor")
+                    if isinstance(ta_c, dict) and str(ta_c.get("unit_id") or "").strip():
+                        tuid = str(ta_c["unit_id"]).strip()
+                        if tuid not in unit_map:
+                            ek = f"{nid_lbl}:table_anchor:{tuid}"
+                            missing_units.append(ek)
+                            suggestions[ek] = _suggest_units_for_missing(n, tuid, unit_map, d_sid)
+            for idx_e, e in enumerate(draft.get("edges", []), start=1):
+                eid_lbl = str(e.get("id") or f"{d_sid}_E{idx_e}")
+                pr = e.get("provenance") if isinstance(e.get("provenance"), dict) else e
+                uid_c = str(e.get("unit_id") or (pr.get("unit_id") if isinstance(pr, dict) else "") or "").strip()
+                if uid_c and uid_c not in unit_map:
+                    ek = f"{eid_lbl}:{uid_c}"
+                    missing_units.append(ek)
+                    suggestions[ek] = _suggest_units_for_missing(e, uid_c, unit_map, d_sid)
+        if missing_units:
+            sorted_uids = sorted(unit_map.keys())
+            uid_range = f"{sorted_uids[0]}..{sorted_uids[-1]}" if sorted_uids else "none"
+            print(json.dumps({
+                "ok": False,
+                "error": f"Unknown unit_id reference(s): {missing_units}",
+                "valid_unit_id_range": uid_range,
+                "suggestions": suggestions,
+            }, ensure_ascii=False, indent=2))
+            return 1
+
     # Preserve existing N_NNN nodes from base
     nodes_by_id: dict[str, dict[str, Any]] = {}
     local_to_global: dict[tuple[str, str], str] = {}
+    raw_to_final_nids: dict[str, list[str]] = defaultdict(list)
     label_type_to_id: dict[tuple[str, str], str] = {}
+    snapped_log: list[dict[str, Any]] = []
     next_n_num = 1
 
     def _alloc_nid() -> str:
@@ -1400,59 +2107,100 @@ def cmd_merge(args: argparse.Namespace) -> int:
         next_n_num += 1
         return nid
 
-    # Parse explicit merge & non-merge directives from merge_decisions.json
+    # Parse explicit merge, non-merge & homonym directives from merge_decisions.json
     explicit_non_merge_pairs: set[frozenset[str]] = set()
-    non_merge_records: list[dict[str, Any]] = list(base_data.get("non_merge_records", []))
-    merge_records: list[dict[str, Any]] = list(base_data.get("merge_records", []))
-    homonym_conflicts: list[dict[str, Any]] = list(base_data.get("homonym_conflicts", []))
+    non_merge_records: list[dict[str, Any]] = [dict(x) for x in base_data.get("non_merge_records", []) if isinstance(x, dict)]
+    merge_records: list[dict[str, Any]] = [dict(x) for x in base_data.get("merge_records", []) if isinstance(x, dict)]
+    homonym_conflicts: list[dict[str, Any]] = [dict(x) for x in base_data.get("homonym_conflicts", []) if isinstance(x, dict)]
+
+    def _reg_non_merge_tokens(tokens: list[str]) -> None:
+        for i in range(len(tokens)):
+            for j in range(i + 1, len(tokens)):
+                explicit_non_merge_pairs.add(frozenset([tokens[i], tokens[j]]))
+                explicit_non_merge_pairs.add(frozenset([_norm_match(tokens[i]), _norm_match(tokens[j])]))
+
+    for nm in non_merge_records:
+        toks = _extract_ref_tokens(nm.get("labels_or_ids") or nm.get("nodes") or [])
+        if toks:
+            _reg_non_merge_tokens(toks)
+
+    for _, draft in all_drafts:
+        if draft is base_data:
+            continue
+        for nm in draft.get("non_merge_records", []):
+            if isinstance(nm, dict):
+                nm_copy = dict(nm)
+                toks = _extract_ref_tokens(nm_copy.get("labels_or_ids") or nm_copy.get("nodes") or [])
+                if toks:
+                    _reg_non_merge_tokens(toks)
+                if nm_copy not in non_merge_records:
+                    non_merge_records.append(nm_copy)
 
     for nm in decisions.get("non_merge_records", []):
         if isinstance(nm, dict):
-            non_merge_records.append(nm)
-            items = [str(x).strip() for x in (nm.get("labels_or_ids") or nm.get("nodes") or []) if str(x).strip()]
-            for i in range(len(items)):
-                for j in range(i + 1, len(items)):
-                    explicit_non_merge_pairs.add(frozenset([items[i], items[j]]))
-                    explicit_non_merge_pairs.add(frozenset([_norm_match(items[i]), _norm_match(items[j])]))
+            nm_copy = dict(nm)
+            toks = _extract_ref_tokens(nm_copy.get("labels_or_ids") or nm_copy.get("nodes") or [])
+            if toks:
+                _reg_non_merge_tokens(toks)
+            if nm_copy not in non_merge_records:
+                non_merge_records.append(nm_copy)
+
+    for hc in decisions.get("homonym_conflicts", []):
+        if isinstance(hc, dict):
+            hc_copy = dict(hc)
+            toks = _extract_ref_tokens(hc_copy.get("labels_or_ids") or hc_copy.get("nodes") or [])
+            if toks:
+                _reg_non_merge_tokens(toks)
+            if hc_copy not in homonym_conflicts:
+                homonym_conflicts.append(hc_copy)
 
     explicit_merge_groups: list[dict[str, Any]] = []
     for mg in decisions.get("merge_records", []):
         if isinstance(mg, dict):
-            explicit_merge_groups.append(mg)
+            explicit_merge_groups.append(dict(mg))
 
-    # First index existing base N_NNN nodes verbatim
-    base_sid = str(base_data.get("source_id") or "")
+    # First index existing base N_NNN nodes verbatim WITHOUT overwriting inherited historical provenance
     for n in base_data.get("nodes", []):
         raw_id = str(n.get("id", "")).strip()
-        provs = n.get("provenance") if isinstance(n.get("provenance"), list) else [_hydrate_prov(n, unit_map, paper_meta, base_sid)]
-        # Re-hydrate if draft-style provenance
-        hyd_provs = [_hydrate_prov(pr, unit_map, paper_meta, base_sid) if ("unit_id" in pr or "quote_hint" in pr) else pr for pr in provs]
-        if re.fullmatch(r"N_\d{3,}", raw_id):
-            nid = raw_id
-            mnum = int(raw_id.split("_")[1])
-            next_n_num = max(next_n_num, mnum + 1)
-            local_to_global[(base_sid or "__base__", raw_id)] = nid
-            nodes_by_id[nid] = {
-                "id": nid,
-                "label": str(n.get("label", "")).strip(),
-                "entity_type": str(n.get("entity_type", "concept")).strip(),
-                "aliases": list(dict.fromkeys([str(a) for a in n.get("aliases", []) if str(a).strip()] or [str(n.get("label", "")).strip()])),
-                "provenance": hyd_provs,
-            }
-            label_type_to_id[(_norm_match(nodes_by_id[nid]["label"]), nodes_by_id[nid]["entity_type"])] = nid
-
-    all_drafts: list[tuple[str, dict[str, Any]]] = []
-    if base_data and any(not re.fullmatch(r"N_\d{3,}", str(n.get("id", ""))) for n in base_data.get("nodes", [])):
-        all_drafts.append((base_sid or "S1", base_data))
-    for i, inc in enumerate(incoming_list, start=2):
-        all_drafts.append((str(inc.get("source_id") or f"S{i}"), inc))
+        if not re.fullmatch(r"N_\d{3,}", raw_id):
+            continue
+        raw_provs = n.get("provenance") if isinstance(n.get("provenance"), list) else [_hydrate_prov(n, unit_map, paper_meta, base_sid, snapped_log)]
+        hyd_provs: list[dict[str, Any]] = []
+        for pr in raw_provs:
+            if not isinstance(pr, dict):
+                continue
+            pr_sid = str(pr.get("source_id") or "").strip()
+            pr_snip = str(pr.get("evidence_snippet") or "").strip()
+            pr_uid = str(pr.get("unit_id") or "").strip()
+            already_grounded = bool(pr_sid and pr_snip and "quote_hint" not in pr)
+            uid_belongs_elsewhere = bool(pr_uid and pr_uid in unit_map and pr_sid and unit_map[pr_uid].get("source_id") != pr_sid)
+            if already_grounded or uid_belongs_elsewhere:
+                hyd_provs.append(pr)
+            else:
+                hyd_provs.append(_hydrate_prov(pr, unit_map, paper_meta, base_sid, snapped_log))
+        nid = raw_id
+        mnum = int(raw_id.split("_")[1])
+        next_n_num = max(next_n_num, mnum + 1)
+        local_to_global[(base_sid or "__base__", raw_id)] = nid
+        raw_to_final_nids[raw_id].append(nid)
+        lbl_b = str(n.get("label", "")).strip()
+        if lbl_b:
+            raw_to_final_nids[_norm_match(lbl_b)].append(nid)
+        nodes_by_id[nid] = {
+            "id": nid,
+            "label": lbl_b,
+            "entity_type": str(n.get("entity_type", "concept")).strip(),
+            "aliases": list(dict.fromkeys([str(a) for a in n.get("aliases", []) if str(a).strip()] or ([lbl_b] if lbl_b else []))),
+            "provenance": hyd_provs,
+        }
+        label_type_to_id[(_norm_match(lbl_b), nodes_by_id[nid]["entity_type"])] = nid
 
     # Build lookup for explicit merge decisions
     id_to_merge_spec: dict[str, dict[str, Any]] = {}
     for mg in explicit_merge_groups:
-        for tok in mg.get("labels_or_ids", mg.get("nodes", [])):
-            id_to_merge_spec[str(tok).strip()] = mg
-            id_to_merge_spec[_norm_match(str(tok))] = mg
+        for tok in _extract_ref_tokens(mg.get("labels_or_ids", mg.get("nodes", []))):
+            id_to_merge_spec[tok] = mg
+            id_to_merge_spec[_norm_match(tok)] = mg
 
     merge_spec_to_nid: dict[int, str] = {}
     added_nodes = 0
@@ -1467,42 +2215,51 @@ def cmd_merge(args: argparse.Namespace) -> int:
             lbl = str(n.get("label", "")).strip()
             etype = str(n.get("entity_type", "concept")).strip()
             aliases = list(dict.fromkeys([str(a) for a in n.get("aliases", []) if str(a).strip()] + ([lbl] if lbl else [])))
-            hyd_p = _hydrate_prov(n, unit_map, paper_meta, d_sid) if not isinstance(n.get("provenance"), list) else n["provenance"]
-            prov_list = hyd_p if isinstance(hyd_p, list) else [hyd_p]
+            if isinstance(n.get("provenance"), list):
+                prov_list = []
+                for pr in n["provenance"]:
+                    if isinstance(pr, dict):
+                        if pr.get("evidence_snippet") and pr.get("source_id") and "quote_hint" not in pr:
+                            prov_list.append(pr)
+                        else:
+                            prov_list.append(_hydrate_prov(pr, unit_map, paper_meta, d_sid, snapped_log))
+                if not prov_list:
+                    prov_list = [_hydrate_prov(n, unit_map, paper_meta, d_sid, snapped_log)]
+            else:
+                prov_list = [_hydrate_prov(n, unit_map, paper_meta, d_sid, snapped_log)]
 
             # 1. Check explicit merge decision
             mg_spec = id_to_merge_spec.get(raw_id) or id_to_merge_spec.get(_norm_match(lbl))
             target_nid: str | None = None
             if mg_spec is not None:
-                # Check if any existing kept_id already matches or if group already allocated
                 kept = str(mg_spec.get("kept_id", "")).strip()
                 if kept and kept in nodes_by_id:
                     target_nid = kept
                 elif id(mg_spec) in merge_spec_to_nid:
                     target_nid = merge_spec_to_nid[id(mg_spec)]
                 else:
-                    for tok in mg_spec.get("labels_or_ids", mg_spec.get("nodes", [])):
+                    for tok in _extract_ref_tokens(mg_spec.get("labels_or_ids", mg_spec.get("nodes", []))):
                         if tok in nodes_by_id:
                             target_nid = tok
                             break
                         for cand_nid, cand_n in nodes_by_id.items():
-                            if _norm_match(cand_n["label"]) == _norm_match(str(tok)):
+                            if _norm_match(cand_n["label"]) == _norm_match(tok):
                                 target_nid = cand_nid
                                 break
                         if target_nid:
                             break
-            # 2. Check conservative exact (norm_label, entity_type) auto-match ONLY if not blocked by non_merge_records
+
+            # 2. Conservative exact (norm_label, entity_type) auto-match ONLY within the SAME source_id (never cross-paper!)
             if target_nid is None and (_norm_match(lbl), etype) in label_type_to_id:
                 cand_nid = label_type_to_id[(_norm_match(lbl), etype)]
                 cand_node = nodes_by_id[cand_nid]
-                cand_sids = {p.get("source_id") for p in cand_node.get("provenance", [])}
+                cand_sids = {p.get("source_id") for p in cand_node.get("provenance", []) if p.get("source_id")}
                 is_blocked = (
                     frozenset([raw_id, cand_nid]) in explicit_non_merge_pairs
                     or frozenset([_norm_match(lbl), _norm_match(cand_node["label"])]) in explicit_non_merge_pairs
                     or etype in ("experimental_condition", "sample_instance")
                 )
-                if not is_blocked and (d_sid in cand_sids or not explicit_non_merge_pairs):
-                    # Safe intra-paper or non-conflicting canonical concept merge
+                if not is_blocked and (d_sid in cand_sids):
                     target_nid = cand_nid
 
             if target_nid is not None and target_nid in nodes_by_id:
@@ -1517,13 +2274,11 @@ def cmd_merge(args: argparse.Namespace) -> int:
                         merge_records.append({
                             "kept_id": target_nid,
                             "canonical_label": existing["label"],
-                            "merged_from": [x for x in mg_spec.get("labels_or_ids", mg_spec.get("nodes", [])) if x != target_nid],
+                            "merged_from": [x for x in _extract_ref_tokens(mg_spec.get("labels_or_ids", mg_spec.get("nodes", []))) if x != target_nid],
                             "rationale": mg_spec.get("rationale", "Explicitly aligned across sources."),
                             "evidence_units": mg_spec.get("evidence_units", [p.get("unit_id") for p in prov_list if p.get("unit_id")]),
                         })
-                local_to_global[(d_sid, raw_id)] = target_nid
-                if lbl:
-                    local_to_global[(d_sid, _norm_match(lbl))] = target_nid
+                assigned_nid = target_nid
                 merged_nodes += 1
             else:
                 new_nid = _alloc_nid()
@@ -1537,21 +2292,67 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 }
                 if mg_spec is not None:
                     merge_spec_to_nid[id(mg_spec)] = new_nid
-                local_to_global[(d_sid, raw_id)] = new_nid
-                if lbl:
-                    local_to_global[(d_sid, _norm_match(lbl))] = new_nid
                 if (_norm_match(final_lbl), etype) not in label_type_to_id:
                     label_type_to_id[(_norm_match(final_lbl), etype)] = new_nid
+                assigned_nid = new_nid
                 added_nodes += 1
+
+            local_to_global[(d_sid, raw_id)] = assigned_nid
+            if lbl:
+                local_to_global[(d_sid, _norm_match(lbl))] = assigned_nid
+            for al in aliases:
+                nal = _norm_match(al)
+                if nal and (d_sid, nal) not in local_to_global:
+                    local_to_global[(d_sid, nal)] = assigned_nid
+            if raw_id:
+                raw_to_final_nids[raw_id].append(assigned_nid)
+            if lbl:
+                raw_to_final_nids[_norm_match(lbl)].append(assigned_nid)
+
+    # Remap local draft IDs inside non_merge_records and homonym_conflicts to final N_NNN IDs
+    def _remap_record_refs(rec: dict[str, Any]) -> None:
+        raw_items = rec.get("labels_or_ids") or rec.get("nodes") or []
+        toks = _extract_ref_tokens(raw_items)
+        resolved_ids: list[str] = []
+        resolved_labels: list[str] = []
+        for t in toks:
+            if t in nodes_by_id:
+                resolved_ids.append(t)
+                resolved_labels.append(nodes_by_id[t]["label"])
+            elif t in raw_to_final_nids:
+                for fnid in raw_to_final_nids[t]:
+                    resolved_ids.append(fnid)
+                    if fnid in nodes_by_id:
+                        resolved_labels.append(nodes_by_id[fnid]["label"])
+            elif _norm_match(t) in raw_to_final_nids:
+                for fnid in raw_to_final_nids[_norm_match(t)]:
+                    resolved_ids.append(fnid)
+                    if fnid in nodes_by_id:
+                        resolved_labels.append(nodes_by_id[fnid]["label"])
+        resolved_ids = list(dict.fromkeys(resolved_ids))
+        resolved_labels = list(dict.fromkeys(resolved_labels))
+        if resolved_ids:
+            rec["resolved_node_ids"] = resolved_ids
+            rec["labels_or_ids"] = resolved_ids
+        if resolved_labels:
+            rec["resolved_labels"] = resolved_labels
+
+    for nm in non_merge_records:
+        _remap_record_refs(nm)
+    for hc in homonym_conflicts:
+        _remap_record_refs(hc)
 
     # Merge edges
     edges_list: list[dict[str, Any]] = []
     next_e_num = 1
     seen_edge_keys: set[tuple[str, str, str, str, str]] = set()
-    # Keep existing base edges if base was already N_NNN/E_NNN KG
     for e in base_data.get("edges", []):
         if re.fullmatch(r"E_\d{3,}", str(e.get("id", ""))):
-            hyd_ep = _hydrate_prov(e, unit_map, paper_meta, base_sid) if ("unit_id" in e or not e.get("provenance")) else e["provenance"]
+            pr = e.get("provenance")
+            if isinstance(pr, dict) and pr.get("source_id") and pr.get("evidence_snippet") and "quote_hint" not in pr:
+                hyd_ep = pr
+            else:
+                hyd_ep = _hydrate_prov(e, unit_map, paper_meta, base_sid, snapped_log)
             e_copy = dict(e)
             e_copy["provenance"] = hyd_ep
             edges_list.append(e_copy)
@@ -1567,21 +2368,59 @@ def cmd_merge(args: argparse.Namespace) -> int:
             return local_to_global[(d_sid, nref)]
         if ref in nodes_by_id:
             return ref
+        # Restrict fallback lookup to same-source nodes first, then explicitly merged multi-source nodes
         for nid, node in nodes_by_id.items():
-            if _norm_match(node["label"]) == nref or any(_norm_match(a) == nref for a in node.get("aliases", [])):
+            nsids = {p.get("source_id") for p in node.get("provenance", []) if p.get("source_id")}
+            if d_sid in nsids and (_norm_match(node["label"]) == nref or any(_norm_match(a) == nref for a in node.get("aliases", []))):
+                return nid
+        for nid, node in nodes_by_id.items():
+            nsids = {p.get("source_id") for p in node.get("provenance", []) if p.get("source_id")}
+            if len(nsids) >= 2 and (_norm_match(node["label"]) == nref or any(_norm_match(a) == nref for a in node.get("aliases", []))):
                 return nid
         return ref
 
+    def _suggest_nodes(ref: str, d_sid: str) -> list[dict[str, Any]]:
+        scored_n: list[tuple[float, dict[str, Any]]] = []
+        for nid, node in nodes_by_id.items():
+            nsids = sorted({str(p.get("source_id") or "") for p in node.get("provenance", []) if p.get("source_id")})
+            sc = max([_score_text_overlap(ref, node["label"])] + [_score_text_overlap(ref, a) for a in node.get("aliases", [])])
+            if d_sid in nsids:
+                sc += 0.25
+            scored_n.append((sc, {"id": nid, "label": node["label"], "sources": nsids}))
+        scored_n.sort(key=lambda x: x[0], reverse=True)
+        return [x[1] for x in scored_n[:3]]
+
+    # Collect all draft edges (including non-E_NNN edges from base_data even when base nodes used N_NNN!)
+    edge_batches: list[tuple[str, list[dict[str, Any]]]] = []
+    if base_data:
+        non_e_base = [e for e in base_data.get("edges", []) if not re.fullmatch(r"E_\d{3,}", str(e.get("id", "")))]
+        if non_e_base:
+            edge_batches.append((base_sid or "S1", non_e_base))
+    for i, inc in enumerate(incoming_list, start=2):
+        edge_batches.append((str(inc.get("source_id") or f"S{i}"), inc.get("edges", [])))
+
     added_edges = 0
-    for d_sid, draft in all_drafts:
-        for e in draft.get("edges", []):
-            if re.fullmatch(r"E_\d{3,}", str(e.get("id", ""))) and base_data is draft:
+    unresolved_edges: list[dict[str, Any]] = []
+    for d_sid, e_list in edge_batches:
+        for idx_e, e in enumerate(e_list, start=1):
+            raw_s = str(e.get("source", "")).strip()
+            raw_t = str(e.get("target", "")).strip()
+            src_id = _resolve_node_ref(raw_s, d_sid)
+            tgt_id = _resolve_node_ref(raw_t, d_sid)
+            if src_id not in nodes_by_id or tgt_id not in nodes_by_id:
+                unresolved_edges.append({
+                    "source_id": d_sid,
+                    "edge_ref": e.get("id") or f"{d_sid}_E{idx_e}",
+                    "unresolved_source": None if src_id in nodes_by_id else {"ref": raw_s, "suggestions": _suggest_nodes(raw_s, d_sid)},
+                    "unresolved_target": None if tgt_id in nodes_by_id else {"ref": raw_t, "suggestions": _suggest_nodes(raw_t, d_sid)},
+                })
                 continue
-            src_id = _resolve_node_ref(str(e.get("source", "")).strip(), d_sid)
-            tgt_id = _resolve_node_ref(str(e.get("target", "")).strip(), d_sid)
             rel = str(e.get("relation", "")).strip()
             cond = str(e.get("conditions", "") or "none_explicit").strip()
-            hyd_ep = _hydrate_prov(e, unit_map, paper_meta, d_sid)
+            ev_lvl = str(e.get("evidence_level") or "E1_direct_explicit").strip()
+            default_attr = "reported_prior_work" if ev_lvl == "E3_secondary_reported" else "author_claim"
+            attr = str(e.get("attribution") or default_attr).strip()
+            hyd_ep = _hydrate_prov(e, unit_map, paper_meta, d_sid, snapped_log)
             ekey = (src_id, rel, tgt_id, _norm_match(cond), str(hyd_ep.get("source_id", d_sid)))
             if ekey in seen_edge_keys:
                 continue
@@ -1594,11 +2433,21 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 "target": tgt_id,
                 "relation": rel,
                 "conditions": cond,
-                "attribution": str(e.get("attribution") or "author_claim"),
-                "evidence_level": str(e.get("evidence_level") or "E1_direct_explicit"),
+                "attribution": attr,
+                "evidence_level": ev_lvl,
                 "provenance": hyd_ep,
             })
             added_edges += 1
+
+    if unresolved_edges:
+        print(json.dumps({
+            "ok": False,
+            "error": f"Unresolved edge endpoint(s) in merge: {len(unresolved_edges)} edge(s) reference unknown nodes.",
+            "unresolved_edges": unresolved_edges[:10],
+        }, ensure_ascii=False, indent=2))
+        return 1
+
+    for d_sid, draft in all_drafts:
         for u in draft.get("uncertain_relations", []):
             if u not in uncertain_relations:
                 u_copy = dict(u)
@@ -1606,13 +2455,17 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 u_copy["target"] = _resolve_node_ref(str(u.get("target", "")), d_sid)
                 uncertain_relations.append(u_copy)
         for hc in draft.get("homonym_conflicts", []):
-            if hc not in homonym_conflicts:
-                homonym_conflicts.append(hc)
+            if isinstance(hc, dict):
+                hc_copy = dict(hc)
+                _remap_record_refs(hc_copy)
+                if hc_copy not in homonym_conflicts:
+                    homonym_conflicts.append(hc_copy)
 
     # Radar Scan (for both --audit and merge_log.conflicts)
     nodes_list = list(nodes_by_id.values())
     homonym_cands: list[dict[str, Any]] = []
     non_merge_cands: list[dict[str, Any]] = []
+    merge_cands: list[dict[str, Any]] = []
     acr_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     tok_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for n in nodes_list:
@@ -1635,31 +2488,70 @@ def cmd_merge(args: argparse.Namespace) -> int:
         all_sids = {s for x in grp for s in x["sources"]}
         if len(all_sids) >= 2 and len(grp) >= 2:
             non_merge_cands.append({"shared_term": core, "nodes": grp, "recommendation": "Verify whether distinct physical samples/conditions prevent merging; document in non_merge_records or merge_records."})
+            if all(x["type"] in ("method", "task", "researcher") for x in grp) and len({x["type"] for x in grp}) == 1:
+                merge_cands.append({"shared_term": core, "entity_type": grp[0]["type"], "nodes": grp, "recommendation": "Candidate canonical concept merge if identical architecture/task/author across papers."})
 
-    # Edge conflict scan (opposing relation or reciprocal outperforms)
+    # Edge conflict scan (opposing relation, reciprocal outperforms by ID or core label, plus standalone contradicts)
     conflict_cands: list[dict[str, Any]] = []
-    edge_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    for e in edges_list:
-        edge_by_pair[(e["source"], e["target"])].append(e)
-    seen_conf_pairs: set[frozenset[str]] = set()
-    for e1 in edges_list:
-        for e2 in edge_by_pair.get((e1["source"], e1["target"]), []):
-            if e1["id"] >= e2["id"]:
-                continue
-            if (e1["relation"], e2["relation"]) in OPPOSITE_REL_PAIRS:
-                conflict_cands.append({"edge_ids": [e1["id"], e2["id"]], "type": "opposing_relation", "pair": [nodes_by_id.get(e1["source"], {}).get("label"), nodes_by_id.get(e1["target"], {}).get("label")], "conditions": [e1["conditions"], e2["conditions"]]})
-        if e1["relation"] == "outperforms":
-            for e2 in edge_by_pair.get((e1["target"], e1["source"]), []):
-                if e2["relation"] == "outperforms":
-                    fp = frozenset([e1["id"], e2["id"]])
-                    if fp not in seen_conf_pairs:
-                        seen_conf_pairs.add(fp)
-                        conflict_cands.append({"edge_ids": sorted([e1["id"], e2["id"]]), "type": "reciprocal_outperforms", "pair": [nodes_by_id.get(e1["source"], {}).get("label"), nodes_by_id.get(e1["target"], {}).get("label")], "conditions": [e1["conditions"], e2["conditions"]]})
+    seen_conf_fps: set[frozenset[str]] = set()
+
+    def _core_lbl(nid: str) -> str:
+        raw = nodes_by_id.get(nid, {}).get("label", nid)
+        return re.sub(r"\s*\[[^\]]+\]$", "", _norm_match(raw))
+
+    for i1, e1 in enumerate(edges_list):
+        if e1["relation"] == "contradicts":
+            fp = frozenset([e1["id"]])
+            if fp not in seen_conf_fps:
+                seen_conf_fps.add(fp)
+                conflict_cands.append({
+                    "edge_ids": [e1["id"]],
+                    "type": "explicit_contradicts",
+                    "pair": [nodes_by_id.get(e1["source"], {}).get("label"), nodes_by_id.get(e1["target"], {}).get("label")],
+                    "conditions": [e1["conditions"]],
+                })
+        s1, t1 = e1["source"], e1["target"]
+        cs1, ct1 = _core_lbl(s1), _core_lbl(t1)
+        for e2 in edges_list[i1 + 1 :]:
+            s2, t2 = e2["source"], e2["target"]
+            cs2, ct2 = _core_lbl(s2), _core_lbl(t2)
+            same_dir = (s1 == s2 and t1 == t2) or (cs1 == cs2 and ct1 == ct2)
+            rev_dir = (s1 == t2 and t1 == s2) or (cs1 == ct2 and ct1 == cs2)
+            if same_dir and (e1["relation"], e2["relation"]) in OPPOSITE_REL_PAIRS:
+                fp = frozenset([e1["id"], e2["id"]])
+                if fp not in seen_conf_fps:
+                    seen_conf_fps.add(fp)
+                    conflict_cands.append({
+                        "edge_ids": sorted([e1["id"], e2["id"]]),
+                        "type": "opposing_relation",
+                        "pair": [nodes_by_id.get(s1, {}).get("label"), nodes_by_id.get(t1, {}).get("label")],
+                        "conditions": [e1["conditions"], e2["conditions"]],
+                    })
+            elif rev_dir and e1["relation"] == "outperforms" and e2["relation"] == "outperforms":
+                fp = frozenset([e1["id"], e2["id"]])
+                if fp not in seen_conf_fps:
+                    seen_conf_fps.add(fp)
+                    conflict_cands.append({
+                        "edge_ids": sorted([e1["id"], e2["id"]]),
+                        "type": "reciprocal_outperforms",
+                        "pair": [nodes_by_id.get(s1, {}).get("label"), nodes_by_id.get(t1, {}).get("label")],
+                        "conditions": [e1["conditions"], e2["conditions"]],
+                    })
+
+    # Union base_data.sources + idx_data.sources cleanly so historical sources from existing_kg.json are preserved
+    merged_sources: list[dict[str, Any]] = []
+    seen_src_ids: set[str] = set()
+    for sr in list(base_data.get("sources", [])) + list(idx_data.get("sources", [])):
+        if isinstance(sr, dict):
+            sid_sr = str(sr.get("source_id") or sr.get("name") or "")
+            if sid_sr and sid_sr not in seen_src_ids:
+                seen_src_ids.add(sid_sr)
+                merged_sources.append(sr)
 
     alias_map = [{"node_id": n["id"], "canonical": n["label"], "entity_type": n["entity_type"], "aliases": n.get("aliases", [])} for n in nodes_list]
     kg_out = {
-        "schema_version": "2.0",
-        "sources": idx_data.get("sources", []),
+        "schema_version": "3.0",
+        "sources": merged_sources,
         "nodes": nodes_list,
         "edges": edges_list,
         "alias_map": alias_map,
@@ -1685,9 +2577,11 @@ def cmd_merge(args: argparse.Namespace) -> int:
     audit_obj = {
         "nodes": len(nodes_list),
         "edges": len(edges_list),
-        "homonym_candidates": homonym_cands,
-        "non_merge_candidates": non_merge_cands,
-        "conflict_candidates": conflict_cands,
+        "merge_candidates": merge_cands[:30],
+        "homonym_candidates": homonym_cands[:30],
+        "non_merge_candidates": non_merge_cands[:30],
+        "conflict_candidates": conflict_cands[:30],
+        "snapped_quote_hints": snapped_log[:20],
         "merge_log": kg_out["merge_log"],
         "out_kg": str(args.out) if args.out else None,
     }
@@ -1720,6 +2614,7 @@ def _execute_single_query(qspec: dict[str, Any], kg: dict[str, Any], idx: int) -
     op = str(qspec.get("op") or "neighbors").strip().lower()
     qid = str(qspec.get("query_id") or f"Q{idx}").strip()
     question = str(qspec.get("question") or f"Graph query ({op})").strip()
+    max_edges = max(1, int(qspec.get("max_edges", 50) or 50))
 
     matched_nids: list[str] = []
     matched_eids: list[str] = []
@@ -1729,10 +2624,18 @@ def _execute_single_query(qspec: dict[str, Any], kg: dict[str, Any], idx: int) -
     if op == "neighbors":
         seed = str(qspec.get("node") or qspec.get("seed") or "")
         hops = max(1, int(qspec.get("hops", 1) or 1))
+        direction = str(qspec.get("direction") or "both").strip().lower()
         rel_f = qspec.get("relation")
         rel_set = {rel_f} if isinstance(rel_f, str) and rel_f else (set(rel_f) if isinstance(rel_f, list) else set())
         sid_f = str(qspec.get("source_id") or "").strip()
         frontier = set(_resolve_kg_node(seed, nodes))
+        if not frontier and seed:
+            scored_s = sorted(
+                ((_score_text_overlap(seed, n.get("label", "")), {"id": n["id"], "label": n.get("label", "")}) for n in nodes),
+                key=lambda x: x[0],
+                reverse=True,
+            )
+            extra_notes.append({"unresolved_seed": seed, "candidate_nodes": [x[1] for x in scored_s[:5]]})
         visited = set(frontier)
         for _ in range(hops):
             nxt_f: set[str] = set()
@@ -1741,10 +2644,10 @@ def _execute_single_query(qspec: dict[str, Any], kg: dict[str, Any], idx: int) -
                     continue
                 if sid_f and e.get("provenance", {}).get("source_id") != sid_f:
                     continue
-                if e["source"] in frontier:
+                if direction in ("both", "out") and e["source"] in frontier:
                     matched_eids.append(e["id"])
                     nxt_f.add(e["target"])
-                elif e["target"] in frontier:
+                elif direction in ("both", "in") and e["target"] in frontier:
                     matched_eids.append(e["id"])
                     nxt_f.add(e["source"])
             visited |= nxt_f
@@ -1753,8 +2656,17 @@ def _execute_single_query(qspec: dict[str, Any], kg: dict[str, Any], idx: int) -
         matched_eids = list(dict.fromkeys(matched_eids))
 
     elif op == "shortest-path":
-        src_cands = set(_resolve_kg_node(str(qspec.get("source") or qspec.get("from") or ""), nodes))
-        tgt_cands = set(_resolve_kg_node(str(qspec.get("target") or qspec.get("to") or ""), nodes))
+        src_ref = str(qspec.get("source") or qspec.get("from") or "")
+        tgt_ref = str(qspec.get("target") or qspec.get("to") or "")
+        src_cands = set(_resolve_kg_node(src_ref, nodes))
+        tgt_cands = set(_resolve_kg_node(tgt_ref, nodes))
+        if not src_cands or not tgt_cands:
+            scored_p = sorted(
+                ((max(_score_text_overlap(src_ref, n.get("label", "")), _score_text_overlap(tgt_ref, n.get("label", ""))), {"id": n["id"], "label": n.get("label", "")}) for n in nodes),
+                key=lambda x: x[0],
+                reverse=True,
+            )
+            extra_notes.append({"unresolved_endpoint": {"source": src_ref, "target": tgt_ref}, "candidate_nodes": [x[1] for x in scored_p[:5]]})
         adj: dict[str, list[tuple[str, str]]] = defaultdict(list)
         for e in edges:
             adj[e["source"]].append((e["target"], e["id"]))
@@ -1785,6 +2697,7 @@ def _execute_single_query(qspec: dict[str, Any], kg: dict[str, Any], idx: int) -
         rel_set = {rel_f} if isinstance(rel_f, str) and rel_f else (set(rel_f) if isinstance(rel_f, list) else set())
         sid_f = str(qspec.get("source_id") or "").strip()
         attr_f = str(qspec.get("attribution") or "").strip()
+        etype_f = str(qspec.get("entity_type") or "").strip()
         cond_sub = _norm_match(str(qspec.get("condition_contains") or ""))
         for e in edges:
             if rel_set and e.get("relation") not in rel_set:
@@ -1793,6 +2706,11 @@ def _execute_single_query(qspec: dict[str, Any], kg: dict[str, Any], idx: int) -
                 continue
             if attr_f and e.get("attribution") != attr_f:
                 continue
+            if etype_f:
+                st = nmap.get(e["source"], {}).get("entity_type")
+                tt = nmap.get(e["target"], {}).get("entity_type")
+                if etype_f not in (st, tt):
+                    continue
             if cond_sub and cond_sub not in _norm_match(str(e.get("conditions", ""))):
                 continue
             matched_eids.append(e["id"])
@@ -1800,18 +2718,22 @@ def _execute_single_query(qspec: dict[str, Any], kg: dict[str, Any], idx: int) -
         matched_nids = list(dict.fromkeys(matched_nids))
 
     elif op == "cross-paper-bridge":
-        shared_nids = {n["id"] for n in nodes if len({p.get("source_id", "") for p in n.get("provenance", []) if p.get("source_id")}) >= 2}
+        merged_nids = {n["id"] for n in nodes if len({p.get("source_id", "") for p in n.get("provenance", []) if p.get("source_id")}) >= 2}
+        non_merged_nids: set[str] = set()
         nm_pairs = []
         for nm in kg.get("non_merge_records", []):
-            toks = nm.get("labels_or_ids") or nm.get("nodes") or []
+            toks = nm.get("resolved_node_ids") or _extract_ref_tokens(nm.get("labels_or_ids") or nm.get("nodes") or [])
             for t in toks:
-                shared_nids.update(_resolve_kg_node(str(t), nodes))
+                non_merged_nids.update(_resolve_kg_node(t, nodes))
             nm_pairs.append(nm)
+        bridge_nids = merged_nids | non_merged_nids
         for e in edges:
-            if e["source"] in shared_nids or e["target"] in shared_nids:
+            if e["source"] in bridge_nids or e["target"] in bridge_nids:
                 matched_eids.append(e["id"])
                 matched_nids.extend([e["source"], e["target"]])
-        matched_nids = list(dict.fromkeys(list(shared_nids) + matched_nids))
+        matched_nids = list(dict.fromkeys(list(bridge_nids) + matched_nids))
+        if merged_nids or non_merged_nids:
+            extra_notes.append({"shared_merged_node_ids": sorted(merged_nids), "non_merged_node_ids": sorted(non_merged_nids)})
         extra_notes.extend(nm_pairs)
 
     elif op == "conflicts":
@@ -1820,14 +2742,23 @@ def _execute_single_query(qspec: dict[str, Any], kg: dict[str, Any], idx: int) -
                 if eid in emap:
                     matched_eids.append(eid)
                     matched_nids.extend([emap[eid]["source"], emap[eid]["target"]])
+        for e in edges:
+            if e.get("relation") == "contradicts" and e["id"] not in matched_eids:
+                matched_eids.append(e["id"])
+                matched_nids.extend([e["source"], e["target"]])
         matched_eids = list(dict.fromkeys(matched_eids))
         matched_nids = list(dict.fromkeys(matched_nids))
         extra_notes.extend(kg.get("homonym_conflicts", []))
         extra_notes.extend(kg.get("uncertain_relations", []))
 
+    total_matched_edges = len(matched_eids)
+    truncated = total_matched_edges > max_edges
+    capped_eids = matched_eids[:max_edges]
+
     matched_edges_objs = []
     ev_list = []
-    for eid in matched_eids:
+    seen_ev_sigs: set[str] = set()
+    for eid in capped_eids:
         e = emap.get(eid)
         if not e:
             continue
@@ -1840,18 +2771,62 @@ def _execute_single_query(qspec: dict[str, Any], kg: dict[str, Any], idx: int) -
             "target_label": nmap.get(e["target"], {}).get("label", e["target"]),
             "conditions": e.get("conditions", ""),
         })
-        ev_list.append(e.get("provenance", {}))
+        prov_e = e.get("provenance", {})
+        ev_sig = json.dumps(prov_e, sort_keys=True, ensure_ascii=False)
+        if ev_sig not in seen_ev_sigs:
+            seen_ev_sigs.add(ev_sig)
+            ev_list.append(prov_e)
 
-    status = "answered" if (matched_nids or matched_edges_objs or extra_notes) else "no_matching_relations_reported"
+    has_real_hit = bool(matched_nids or matched_edges_objs or any(not (isinstance(x, dict) and ("unresolved_seed" in x or "unresolved_endpoint" in x)) for x in extra_notes))
+    status = "answered" if has_real_hit else "no_matching_relations_reported"
+
+    if op == "neighbors":
+        seed_lbl = str(qspec.get("node") or qspec.get("seed") or "target")
+        hops_v = max(1, int(qspec.get("hops", 1) or 1))
+        if matched_nids or matched_edges_objs:
+            answer_summary = f"Found {len(matched_nids)} node(s) and {total_matched_edges} grounded edge(s) within {hops_v} hop(s) of {seed_lbl}."
+        else:
+            answer_summary = f"No matching grounded relations reported for {seed_lbl}."
+    elif op == "shortest-path":
+        src_r = str(qspec.get("source") or qspec.get("from") or "source")
+        tgt_r = str(qspec.get("target") or qspec.get("to") or "target")
+        if paths_out:
+            answer_summary = f"Shortest grounded path ({len(matched_eids)} hop(s)): {' -> '.join(paths_out[0])}."
+        else:
+            answer_summary = f"No grounded path reported between {src_r} and {tgt_r}."
+    elif op == "cross-paper-bridge":
+        merged_lbls = [nmap[nid]["label"] for nid in sorted(merged_nids) if nid in nmap][:8] if op == "cross-paper-bridge" else []
+        nm_lbls = [nmap[nid]["label"] for nid in sorted(non_merged_nids) if nid in nmap][:8] if op == "cross-paper-bridge" else []
+        answer_summary = (
+            f"Aligned cross-paper concepts ({len(merged_nids)}): {', '.join(merged_lbls) or 'none'}; "
+            f"intentionally kept separate ({len(non_merged_nids)}): {', '.join(nm_lbls) or 'none'}; "
+            f"{total_matched_edges} grounded edge(s)."
+        )
+    elif op == "conflicts":
+        hc_cnt = len(kg.get("homonym_conflicts", []))
+        ur_cnt = len(kg.get("uncertain_relations", []))
+        if total_matched_edges or hc_cnt or ur_cnt:
+            answer_summary = f"Found {total_matched_edges} conflicting edge(s), {hc_cnt} homonym conflict(s), and {ur_cnt} uncertain relation(s)."
+        else:
+            answer_summary = "No conflicting or uncertain relations reported."
+    else:
+        if total_matched_edges or matched_nids:
+            answer_summary = f"Matched {total_matched_edges} grounded edge(s) across {len(matched_nids)} node(s)."
+        else:
+            answer_summary = "No matching grounded relations reported."
+
     return {
         "query_id": qid,
         "question": question,
         "op": op,
         "params": {k: v for k, v in qspec.items() if k not in ("query_id", "question", "op")},
         "status": status,
+        "answer_summary": answer_summary,
         "matched_node_ids": matched_nids,
         "matched_node_labels": [nmap[nid]["label"] for nid in matched_nids if nid in nmap],
         "matched_edges": matched_edges_objs,
+        "total_matched_edges": total_matched_edges,
+        "truncated": truncated,
         "paths": paths_out,
         "supporting_evidence": ev_list,
         "unanswered_or_uncertain": extra_notes if extra_notes else [],
@@ -1914,7 +2889,24 @@ def cmd_query(args: argparse.Namespace) -> int:
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps({"queries": executed}, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps({"ok": True, "queries_executed": len(executed), "queries": executed}, ensure_ascii=False, indent=2))
+    compact_summaries = [
+        {
+            "query_id": q["query_id"],
+            "op": q["op"],
+            "status": q["status"],
+            "answer_summary": q.get("answer_summary", ""),
+            "matched_nodes": len(q["matched_node_ids"]),
+            "matched_edges": len(q["matched_edges"]),
+            "total_matched_edges": q.get("total_matched_edges", len(q["matched_edges"])),
+            "paths": q["paths"],
+            "sample_edges": [
+                f"{me['source_label']} -[{me['relation']}]-> {me['target_label']}"
+                for me in q["matched_edges"][:3]
+            ],
+        }
+        for q in executed
+    ]
+    print(json.dumps({"ok": True, "queries_executed": len(executed), "queries": compact_summaries}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -1932,30 +2924,94 @@ def _write_graphml(kg: dict[str, Any], out_path: Path) -> None:
         ET.SubElement(root, "key", {"id": kid, "for": kfor, "attr.name": kname, "attr.type": ktype})
     graph = ET.SubElement(root, "graph", {"id": "LiteratureKG", "edgedefault": "directed"})
     for n in kg.get("nodes", []):
-        nel = ET.SubElement(graph, "node", {"id": str(n["id"])})
-        ET.SubElement(nel, "data", {"key": "d0"}).text = str(n.get("label", ""))
-        ET.SubElement(nel, "data", {"key": "d1"}).text = str(n.get("entity_type", ""))
-        srcs = ",".join(sorted({str(p.get("source_id", "")) for p in n.get("provenance", []) if p.get("source_id")}))
+        nel = ET.SubElement(graph, "node", {"id": _sanitize_xml_text(n.get("id", ""))})
+        ET.SubElement(nel, "data", {"key": "d0"}).text = _sanitize_xml_text(n.get("label", ""))
+        ET.SubElement(nel, "data", {"key": "d1"}).text = _sanitize_xml_text(n.get("entity_type", ""))
+        srcs = ",".join(sorted({_sanitize_xml_text(p.get("source_id", "")) for p in n.get("provenance", []) if isinstance(p, dict) and p.get("source_id")}))
         ET.SubElement(nel, "data", {"key": "d2"}).text = srcs
     for e in kg.get("edges", []):
-        eel = ET.SubElement(graph, "edge", {"id": str(e["id"]), "source": str(e["source"]), "target": str(e["target"])})
-        ET.SubElement(eel, "data", {"key": "d3"}).text = str(e.get("relation", ""))
-        ET.SubElement(eel, "data", {"key": "d4"}).text = str(e.get("conditions", ""))
-        ET.SubElement(eel, "data", {"key": "d5"}).text = str(e.get("attribution", ""))
-        ET.SubElement(eel, "data", {"key": "d6"}).text = str(e.get("provenance", {}).get("source_id", ""))
+        eel = ET.SubElement(graph, "edge", {"id": _sanitize_xml_text(e.get("id", "")), "source": _sanitize_xml_text(e.get("source", "")), "target": _sanitize_xml_text(e.get("target", ""))})
+        ET.SubElement(eel, "data", {"key": "d3"}).text = _sanitize_xml_text(e.get("relation", ""))
+        ET.SubElement(eel, "data", {"key": "d4"}).text = _sanitize_xml_text(e.get("conditions", ""))
+        ET.SubElement(eel, "data", {"key": "d5"}).text = _sanitize_xml_text(e.get("attribution", ""))
+        prov = e.get("provenance") if isinstance(e.get("provenance"), dict) else {}
+        ET.SubElement(eel, "data", {"key": "d6"}).text = _sanitize_xml_text(prov.get("source_id", ""))
     ET.ElementTree(root).write(str(out_path), encoding="utf-8", xml_declaration=True)
 
 
+def _mirror_declared_aliases(target: dict[str, Any], schema_block: Any, kg: dict[str, Any], merge_conflicts: list[Any]) -> None:
+    """Mirror aliased/nested output_contract keys ONLY when declared in output_contract or already present."""
+    if isinstance(schema_block, dict) and isinstance(schema_block.get("properties"), dict):
+        declared = set(schema_block["properties"].keys()) | set(schema_block.get("required", []))
+        sub_schemas = schema_block["properties"]
+    elif isinstance(schema_block, dict):
+        declared = set(schema_block.keys())
+        sub_schemas = schema_block
+    elif isinstance(schema_block, list):
+        declared = {str(x) for x in schema_block if isinstance(x, str)}
+        sub_schemas = {}
+    else:
+        declared = set()
+        sub_schemas = {}
+
+    keys_to_check = declared | set(target.keys())
+    if "entities" in keys_to_check:
+        target["entities"] = kg.get("nodes", [])
+    for ek in ("relations", "relationships", "triples"):
+        if ek in keys_to_check:
+            target[ek] = kg.get("edges", [])
+    if "query_results" in keys_to_check:
+        target["query_results"] = kg.get("queries", [])
+    if "conflicts" in keys_to_check:
+        target["conflicts"] = merge_conflicts
+    for ak in ("entity_alignment", "alignments"):
+        if ak in keys_to_check:
+            target[ak] = kg.get("merge_records", [])
+    for kgk in ("knowledge_graph", "graph"):
+        if kgk in keys_to_check:
+            nested = target.get(kgk) if isinstance(target.get(kgk), dict) else {}
+            nested_out = dict(nested)
+            nested_out["nodes"] = kg.get("nodes", [])
+            nested_out["edges"] = kg.get("edges", [])
+            nested_out["queries"] = kg.get("queries", [])
+            nested_out["merge_records"] = kg.get("merge_records", [])
+            nested_out["non_merge_records"] = kg.get("non_merge_records", [])
+            nested_out["homonym_conflicts"] = kg.get("homonym_conflicts", [])
+            _mirror_declared_aliases(nested_out, sub_schemas.get(kgk), kg, merge_conflicts)
+            target[kgk] = nested_out
+
+
 def cmd_export(args: argparse.Namespace) -> int:
-    if not args.kg.is_file():
-        print(json.dumps({"ok": False, "error": f"Missing KG: {args.kg}"}))
-        return 1
-    kg = json.loads(args.kg.read_text(encoding="utf-8"))
+    out_dir = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result_path = args.result if args.result is not None else (out_dir / "result.json")
     case_data = json.loads(args.case_json.read_text(encoding="utf-8")) if args.case_json and args.case_json.is_file() else {}
     draft_answers = json.loads(args.draft_answers.read_text(encoding="utf-8")) if args.draft_answers and args.draft_answers.is_file() else {}
 
-    out_dir = args.output_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
+    idx_path = args.index
+    if idx_path is None:
+        for cand in (out_dir.parent / "work" / "corpus_index.json", Path("/app/work/corpus_index.json")):
+            if cand.is_file():
+                idx_path = cand
+                break
+    idx_data = json.loads(idx_path.read_text(encoding="utf-8")) if idx_path and idx_path.is_file() else {}
+
+    base_res = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else _scaffold_contract(case_data)
+
+    if getattr(args, "sync_from_result", False):
+        if not result_path.is_file():
+            print(json.dumps({"ok": False, "error": f"Missing result.json for --sync-from-result: {result_path}"}))
+            return 1
+        kg = json.loads(args.kg.read_text(encoding="utf-8")) if args.kg.is_file() else {}
+        for k in ("sources", "nodes", "edges", "alias_map", "merge_records", "non_merge_records", "homonym_conflicts", "uncertain_relations", "queries", "merge_log"):
+            if k in base_res and base_res[k] is not None:
+                kg[k] = base_res[k]
+    else:
+        if not args.kg.is_file():
+            print(json.dumps({"ok": False, "error": f"Missing KG: {args.kg}"}))
+            return 1
+        kg = json.loads(args.kg.read_text(encoding="utf-8"))
+
     kg_out_path = out_dir / "knowledge_graph.json"
     graphml_path = out_dir / "knowledge_graph.graphml"
     summary_path = out_dir / "kg_summary.md"
@@ -1963,56 +3019,121 @@ def cmd_export(args: argparse.Namespace) -> int:
     kg_out_path.write_text(json.dumps(kg, ensure_ascii=False, indent=2), encoding="utf-8")
     _write_graphml(kg, graphml_path)
 
-    nmap = {n["id"]: n["label"] for n in kg.get("nodes", [])}
+    res = dict(base_res)
+    res.pop("verification", None)  # Invalidate any stale verification stamp until verify_kg.py runs
+    for k, v in _scaffold_contract(case_data).items():
+        res.setdefault(k, v)
+    res["case_id"] = case_data.get("case_id") or res.get("case_id") or ""
+    res["status"] = args.status or ("completed" if (kg.get("nodes") and kg.get("queries")) else "partial")
+
+    parse_status = str(idx_data.get("parse_status") or res.get("parse_status") or ("failed" if res["status"] == "failed" else "ok"))
+    res["parse_status"] = parse_status
+    if res["status"] == "failed" or parse_status == "failed":
+        res["case_status"] = "failed"
+    elif res["status"] == "completed":
+        res["case_status"] = "complete"
+    else:
+        res["case_status"] = "incomplete"
+
+    if "document_structure" in res and not res.get("document_structure") and idx_data.get("document_structure"):
+        res["document_structure"] = idx_data["document_structure"]
+
+    for k in ("sources", "nodes", "edges", "alias_map", "merge_records", "non_merge_records", "homonym_conflicts", "uncertain_relations", "queries", "merge_log"):
+        if k in kg and kg[k] is not None and (k != "sources" or kg[k]):
+            res[k] = kg[k]
+
+    # Merge uncertainty & missing_information across ingest, existing result.json, kg, and draft_answers
+    merged_unc: list[Any] = []
+    seen_unc: set[str] = set()
+    for ulst in (base_res.get("uncertainty"), idx_data.get("uncertainty"), kg.get("uncertainty"), draft_answers.get("uncertainty")):
+        if isinstance(ulst, list):
+            for u in ulst:
+                sig = json.dumps(u, sort_keys=True, ensure_ascii=False) if isinstance(u, dict) else str(u)
+                if sig not in seen_unc:
+                    seen_unc.add(sig)
+                    merged_unc.append(u)
+    res["uncertainty"] = merged_unc
+
+    answers_dict = draft_answers.get("output_contract_answers") if isinstance(draft_answers.get("output_contract_answers"), dict) else draft_answers
+    res["missing_information"] = _merge_missing_info(
+        base_res.get("missing_information"),
+        idx_data.get("missing_information"),
+        kg.get("missing_information"),
+        draft_answers.get("missing_information"),
+        answers_dict.get("missing_information") if isinstance(answers_dict, dict) else None,
+    )
+
+    if isinstance(answers_dict, dict):
+        for k, v in answers_dict.items():
+            if k in ("missing_information", "uncertainty"):
+                continue
+            res[k] = v
+
+    merge_conflicts = kg.get("merge_log", {}).get("conflicts", []) if isinstance(kg.get("merge_log"), dict) else []
+    _mirror_declared_aliases(res, case_data.get("output_contract"), kg, merge_conflicts)
+
+    res["kg_path"] = "knowledge_graph.json"
+    res["graphml_path"] = "knowledge_graph.graphml"
+    res["summary_path"] = "kg_summary.md"
+    cr = res.get("change_records")
+    if not isinstance(cr, list):
+        cr = []
+    cr.append({
+        "step": "export",
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "summary": f"Exported KG ({len(kg.get('nodes', []))} nodes, {len(kg.get('edges', []))} edges, {len(kg.get('queries', []))} queries), GraphML, and result.json (status={res['status']}, parse_status={parse_status}).",
+    })
+    res["change_records"] = cr
+    result_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Build comprehensive kg_summary.md
+    nmap = {n["id"]: n.get("label", n["id"]) for n in kg.get("nodes", [])}
     lines = [
         "# Literature Knowledge Graph Summary",
         "",
-        f"- **Nodes:** {len(kg.get('nodes', []))} | **Edges:** {len(kg.get('edges', []))} | **Queries:** {len(kg.get('queries', []))}",
-        f"- **Merge Records:** {len(kg.get('merge_records', []))} | **Non-Merge Guardrail Records:** {len(kg.get('non_merge_records', []))} | **Conflicts:** {len(kg.get('merge_log', {}).get('conflicts', []))}",
-        "",
-        "## Executed Queries",
+        f"- **Status:** `status={res['status']}` | `parse_status={parse_status}` | `case_status={res['case_status']}`",
+        f"- **Graph Scale:** Nodes={len(kg.get('nodes', []))} | Edges={len(kg.get('edges', []))} | Queries={len(kg.get('queries', []))}",
+        f"- **Alignment & Conflicts:** Merge Records={len(kg.get('merge_records', []))} | Non-Merge Guardrails={len(kg.get('non_merge_records', []))} | Homonyms={len(kg.get('homonym_conflicts', []))} | Conflicts={len(merge_conflicts)}",
     ]
+    if res.get("sources"):
+        lines += ["", "## Sources"]
+        for sr in res["sources"]:
+            if isinstance(sr, dict):
+                lines.append(f"- `{sr.get('source_id', '?')}`: {sr.get('title', '')} (`doi={sr.get('doi', 'unknown')}`, `location_type={sr.get('location_type', '')}`)")
+    lines += ["", "## Executed Queries"]
     for q in kg.get("queries", []):
-        lines.append(f"- **{q.get('query_id')}** (`{q.get('status')}`): {q.get('question')} -> nodes={len(q.get('matched_node_ids', []))}, edges={len(q.get('matched_edges', []))}")
+        summ = q.get("answer_summary") or f"nodes={len(q.get('matched_node_ids', []))}, edges={len(q.get('matched_edges', []))}"
+        lines.append(f"- **{q.get('query_id')}** (`{q.get('op')}` | `{q.get('status')}`): {q.get('question')} — {summ}")
     if kg.get("non_merge_records"):
         lines += ["", "## Non-Merge Guardrail Log"]
         for nm in kg["non_merge_records"]:
-            lines.append(f"- `{nm.get('labels_or_ids', nm.get('nodes'))}` ({nm.get('reason', 'distinct')}): {nm.get('rationale', '')}")
+            lines.append(f"- `{nm.get('resolved_labels') or nm.get('labels_or_ids') or nm.get('nodes')}` ({nm.get('reason', 'distinct')}): {nm.get('rationale', '')}")
+    if merge_conflicts:
+        lines += ["", "## Detected Relation Conflicts"]
+        for cf in merge_conflicts[:20]:
+            lines.append(f"- `{cf.get('type')}` on `{cf.get('pair')}` (`{cf.get('edge_ids')}`): conditions={cf.get('conditions')}")
     if kg.get("edges"):
         lines += ["", "## Grounded Edges"]
         for e in kg["edges"][:40]:
             p = e.get("provenance", {})
             loc = f"para:{p.get('paragraph_id')}" if p.get("location_type") == "paragraph_id" else f"p.{p.get('page')}"
             lines.append(f"- `{e['id']}`: **{nmap.get(e['source'], e['source'])}** —[{e['relation']} | {e.get('conditions', '')}]→ **{nmap.get(e['target'], e['target'])}** (`{p.get('source_id')}` {loc})")
+    if res.get("missing_information"):
+        lines += ["", "## Missing Information"]
+        for mi in res["missing_information"]:
+            lines.append(f"- `{mi.get('source_id', '?')}` ({mi.get('location', '?')}): {mi.get('reason', '')}")
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    existing_res_path = out_dir / "result.json"
-    res = json.loads(existing_res_path.read_text(encoding="utf-8")) if existing_res_path.is_file() else _scaffold_contract(case_data)
-    for k, v in _scaffold_contract(case_data).items():
-        res.setdefault(k, v)
-    res["case_id"] = case_data.get("case_id") or res.get("case_id") or ""
-    res["status"] = args.status or ("completed" if (kg.get("nodes") and kg.get("queries")) else "partial")
-    for k in ("sources", "nodes", "edges", "alias_map", "merge_records", "non_merge_records", "homonym_conflicts", "uncertain_relations", "queries", "merge_log"):
-        if k in kg and kg[k] is not None:
-            res[k] = kg[k]
-    if isinstance(draft_answers.get("output_contract_answers"), dict):
-        for k, v in draft_answers["output_contract_answers"].items():
-            res[k] = v
-    else:
-        for k, v in draft_answers.items():
-            res[k] = v
-    res["kg_path"] = "knowledge_graph.json"
-    res["graphml_path"] = "knowledge_graph.graphml"
-    res["summary_path"] = "kg_summary.md"
-    res.setdefault("uncertainty", [])
-    res.setdefault("change_records", []).append({
-        "step": "export",
-        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "summary": f"Exported KG ({len(kg.get('nodes', []))} nodes, {len(kg.get('edges', []))} edges, {len(kg.get('queries', []))} queries), GraphML, and result.json (status={res['status']}).",
-    })
-    existing_res_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    print(json.dumps({"ok": True, "status": res["status"], "nodes": len(res.get("nodes", [])), "edges": len(res.get("edges", [])), "queries": len(res.get("queries", [])), "graphml": str(graphml_path)}, ensure_ascii=False, indent=2))
+    print(json.dumps({
+        "ok": True,
+        "status": res["status"],
+        "parse_status": res["parse_status"],
+        "case_status": res["case_status"],
+        "nodes": len(kg.get("nodes", [])),
+        "edges": len(kg.get("edges", [])),
+        "queries": len(kg.get("queries", [])),
+        "graphml": str(graphml_path),
+    }, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2066,9 +3187,12 @@ def main() -> int:
     p_exp = sub.add_parser("export", help="Export knowledge_graph.json, GraphML, summary Markdown, and result.json.")
     p_exp.add_argument("--kg", type=Path, default=Path("/app/output/knowledge_graph.json"))
     p_exp.add_argument("--case-json", type=Path, default=Path("/input/case.json"))
+    p_exp.add_argument("--index", type=Path, default=None)
     p_exp.add_argument("--output-dir", type=Path, default=Path("/app/output"))
+    p_exp.add_argument("--result", type=Path, default=None)
     p_exp.add_argument("--draft-answers", type=Path, default=None)
     p_exp.add_argument("--status", type=str, default=None, choices=["partial", "completed"])
+    p_exp.add_argument("--sync-from-result", action="store_true", help="Regenerate knowledge_graph.json & GraphML from result.json.")
     p_exp.set_defaults(func=cmd_export)
 
     args = parser.parse_args()
