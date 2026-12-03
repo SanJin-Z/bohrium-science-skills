@@ -22,7 +22,7 @@
 - **Fallback (`pdftotext` only):** Use `pdftotext` default reading order, inspect for cross-line breaks, and note `layout_verification: "text_only_fallback"` in `uncertainty`.
 
 ## 5. Complex / Merged / Multi-Page Tables
-- **Action:** Prefer `pdfplumber` or `fitz.find_tables()` when present; always pair extracted table grids with their `Table N` / `表 N` caption and page number. When a table spans consecutive pages (`Table N (continued)` / `续表`), keep separate page links and add a `continued_from_page` / `merged_cells_unverified` note in `uncertainty` unless verified against rendered PNGs.
+- **Action:** Prefer `pdfplumber` or `fitz.find_tables()` and pair grids with `Table N` / `表 N` captions and pages. For an explicit adjacent-page continuation with matching table number and compatible columns, merge rows in source order and set `page_end`; omit a repeated header but retain a numeric first row as data flagged by `header_uncertain`. Keep ambiguous layouts separate with `continued_from_page`. Verify merged/spanning cells against rendered PNGs rather than filling blank cells speculatively.
 
 ## 6. Budget / Timeout Salvage
 - Always keep the initial `extract_pdf.py` output in `/app/output/result.json` before attempting any slow per-page visual inspection or OCR loop.

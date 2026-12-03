@@ -22,7 +22,7 @@ Do **NOT** trigger this skill when:
 - **Dependencies:** Python 3 standard library plus `PyMuPDF` (`fitz`) with `pdftotext` fallback for PDF extraction; optional OCR fallback when a PDF page has no text layer.
 - **Working directory:** `/app/work` (`segments.json`, `glossary_draft.json`, `glossary_locked.json`).
 - **Deliverable:** `/app/output/result.json` preserving `case_id` and all `output_contract` fields, plus honest `status`, `sources`, `uncertainty`, and `change_records`.
-- **Budget guard:** 64 requests / 900s max. Run `segment_and_glossary.py` first to generate segments, term candidates, and an initial draft `result.json`, then translate segments in batches while enforcing the locked glossary, and always finish with `verify_translation.py --strict`.
+- **Budget guard:** 64 requests / 900s max. Run `segment_and_glossary.py` first to generate segments, term candidates, and an `in_progress` draft `result.json`, then translate segments in batches while enforcing the locked glossary, choose a final `completed`/`partial` status, and always finish with `verify_translation.py --strict`.
 
 ## 5-Step Workflow
 
@@ -56,7 +56,7 @@ python3 -B /skills/weekly-skill/scripts/verify_translation.py \
   --result /app/output/result.json \
   --strict
 ```
-Fix any flagged segment omissions, dropped numbers/formulas/citations/units, polarity mismatches, or glossary drift until `--strict` exits `0`.
+Fix flagged omissions, dropped invariants, polarity mismatches, glossary drift, blank translations, and non-final scaffold status until `--strict` exits `0`. An honest `[UNTRANSLATED: reason]` requires `status: "partial"`.
 
 ### Step 5: `output_contract` & Case Question Completion, Then Finalize Audit Metadata
 Inspect `task.md` and every key declared in `/input/case.json`'s `output_contract`:

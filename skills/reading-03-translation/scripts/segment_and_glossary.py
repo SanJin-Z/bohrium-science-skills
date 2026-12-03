@@ -967,7 +967,10 @@ def main() -> int:
             result[k] = {} if isinstance(v, dict) else ([] if isinstance(v, list) else "")
 
     result["case_id"] = case_data.get("case_id", result.get("case_id", ""))
-    result["status"] = "partial" if uncertainty or not segments else "scaffold_ready"
+    # This is an intermediate draft, never a valid final deliverable.  The
+    # strict verifier rejects this state until the agent supplies translations
+    # and explicitly chooses completed/partial.
+    result["status"] = "in_progress"
     result["sources"] = [{"path": str(s), "backend": backend, "pages": len(pages)} for s in sources]
     result["glossary"] = glossary
     result["bilingual_pairs"] = [

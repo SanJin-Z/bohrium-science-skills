@@ -271,8 +271,15 @@ def verify_translation(
         if missing_segs:
             errors.append(f"Missing segments in bilingual_pairs: {missing_segs[:10]}")
 
+    final_status = result.get("status") in ("completed", "partial", "failed")
+    if not final_status:
+        warnings.append(f"Non-final scaffold status: {result.get('status')!r}; choose completed/partial after translation.")
     if untranslated > 0:
         warnings.append(f"{untranslated}/{len(pairs)} segments still have empty target_text.")
+    if result.get("status") == "completed" and any(
+        str(pair.get("target_text") or "").strip().startswith("[UNTRANSLATED") for pair in pairs
+    ):
+        errors.append("status is 'completed' but intentionally untranslated segments remain; use 'partial'.")
     if invariant_issues:
         warnings.append(f"{len(invariant_issues)} invariant check warning(s) flagged.")
     if glossary_issues:
@@ -282,6 +289,9 @@ def verify_translation(
         "ok": len(errors) == 0,
         "segments_total": len(pairs),
         "segments_translated": len(pairs) - untranslated,
+        "segments_untranslated": untranslated,
+        "status": result.get("status"),
+        "final_status": final_status,
         "invariant_issues": invariant_issues[:15],
         "glossary_issues": glossary_issues[:15],
         "errors": errors,
@@ -299,9 +309,15 @@ def main() -> int:
     args = parser.parse_args()
 
     rep = verify_translation(args.case_json, args.segments_json, args.glossary, args.result)
-    if args.strict and (rep["invariant_issues"] or rep["glossary_issues"]):
+    incomplete_scaffold = (
+        not rep["final_status"]
+        or rep["segments_total"] == 0
+        or rep["segments_untranslated"] > 0
+        or rep.get("status") == "failed"
+    )
+    if args.strict and (rep["invariant_issues"] or rep["glossary_issues"] or incomplete_scaffold):
         rep["ok"] = False
-        rep["errors"].append("Strict mode failed due to invariant or glossary violations.")
+        rep["errors"].append("Strict mode failed due to invariant/glossary violations or an incomplete translation scaffold.")
     print(json.dumps(rep, ensure_ascii=False, indent=2))
     return 0 if rep["ok"] else 1
 

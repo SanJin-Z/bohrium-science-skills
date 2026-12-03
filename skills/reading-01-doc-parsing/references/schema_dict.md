@@ -26,7 +26,7 @@ The extractor reads `/input/case.json`, copies `case_id`, initializes every key 
 - `change_records` (`list[object]`): Chronological log of automated script runs and manual refinements (`step`, `action`, `timestamp_utc`, `summary`).
 - `document` (`object`): `title`, `authors_affiliations`, `abstract`, `page_count`, `layout_type` (`single_column` / `two_column` / `mixed` / `unknown`), `headers_footers`.
 - `sections` (`list[object]`): Hierarchical section headings (`id`, `heading`, `level`, `page_start`, `page_end`, `text_preview`, `paragraph_count`). Wrapped 2-line ALL-CAPS headings are merged automatically.
-- `tables` (`list[object]`): Extracted tables (`id`, `caption`, `page`, `source_method`, `headers`, `rows`, `notes`, optional `header_uncertain`). Degenerate vector-figure boxes are filtered out.
+- `tables` (`list[object]`): Extracted tables (`id`, `caption`, `page`, `source_method`, `headers`, `rows`, `notes`, optional `header_uncertain`, `page_end`, `continued_from_page`). Explicit compatible continuations are merged in row order with `page_end`; ambiguous layouts remain separate with `continued_from_page`. Degenerate vector-figure boxes are filtered out.
 - `equations` (`list[object]`): Numbered equations and special-symbol lines (`id`, `label`, `page`, `text`, `has_greek_or_math_symbols`) preserving `^{...}` / `_{...}` sub/superscript markup from PDF span geometry.
 - `figures` (`list[object]`): Detected multi-line figure captions (`id`, `label`, `page`, `caption`).
 - `footnotes` (`list[object]`): Column-bottom / rule-delimited / marker-anchored footnotes (`page`, optional `marker`, `text`).

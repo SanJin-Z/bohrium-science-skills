@@ -483,6 +483,64 @@ def _is_valid_extracted_table(
     return True
 
 
+def _table_caption_key(caption: str) -> tuple[str, str] | None:
+    """Return a stable table number for matching an explicit continued caption."""
+    match = re.match(r"^\s*(Table\s+(\d+|[IVXLCDM]+)|表\s*(\d+))", caption, re.I)
+    if not match:
+        return None
+    number = match.group(2) or match.group(3) or ""
+    return ("table" if match.group(2) else "表", number.upper())
+
+
+def _normalized_table_header(cells: list[str]) -> list[str]:
+    return [re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", cell.lower()) for cell in cells]
+
+
+def _merge_explicit_cross_page_tables(
+    tables: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge only compatible, explicitly labelled continuations on adjacent pages.
+
+    The page range provides provenance for the merged record.  Ambiguous column
+    layouts remain separate instead of risking silent cell-to-column shifts.
+    """
+    consumed: set[str] = set()
+    for continuation in sorted(tables, key=lambda item: (item["page"], item["id"])):
+        if not continuation.get("continued_table"):
+            continue
+        page_no = continuation["page"]
+        caption_key = _table_caption_key(continuation.get("caption", ""))
+        candidates = [
+            table for table in tables
+            if table["id"] not in consumed
+            and not table.get("continued_table")
+            and table.get("page_end", table["page"]) == page_no - 1
+            and _table_caption_key(table.get("caption", "")) == caption_key
+        ]
+        if not candidates:
+            continue
+        primary = candidates[-1]
+        continuation["continued_from_page"] = page_no - 1
+        primary_headers = primary.get("headers") or []
+        continuation_headers = continuation.get("headers") or []
+        if not primary_headers or not continuation_headers or len(primary_headers) != len(continuation_headers):
+            continue
+        repeated_header = _normalized_table_header(primary_headers) == _normalized_table_header(continuation_headers)
+        if not repeated_header and not continuation.get("header_uncertain"):
+            continue
+        new_rows = continuation.get("rows", []) if repeated_header else [continuation_headers, *continuation.get("rows", [])]
+        if not new_rows:
+            continue
+        primary.setdefault("rows", []).extend(new_rows)
+        primary["page_end"] = page_no
+        primary["notes"] = (
+            f"Explicit continuation merged through p.{page_no}; row order preserved. "
+            "Verify merged/spanning cells against the source pages."
+        )
+        consumed.add(continuation["id"])
+    return [table for table in tables if table["id"] not in consumed]
+
+
 def _strip_headers_footers(text: str, repeated_norms: set[str], page_num: int = 0) -> str:
     """Remove repeated running header/footer lines while protecting page-1 author lines."""
     if not repeated_norms:
@@ -1100,7 +1158,11 @@ def extract_pdf(
         crows = cand["clean_rows"]
         if not _is_valid_extracted_table(crows, pno in pages_with_table_cap, pno in pages_with_fig_cap):
             continue
-        hdr_uncertain = sum(1 for c in crows[0] if re.search(r"±|\d+\.\d+", c)) >= 1
+        hdr_uncertain = any(
+            re.search(r"±|\d+\.\d+", cell)
+            or re.fullmatch(r"[+\-−±]?\s*\d+(?:\s*(?:%|％|K|eV|meV|e?V|nm|um|mm|cm))?", cell.strip(), re.I)
+            for cell in crows[0]
+        )
         note = (
             "Row 0 contains numeric values; verify true column headers against page PNG."
             if hdr_uncertain
@@ -1148,6 +1210,8 @@ def extract_pdf(
                     "severity": "info",
                 }
             )
+
+    extracted_tables = _merge_explicit_cross_page_tables(extracted_tables)
 
     # Compact section view for result.json (keep full anchored text in work/full_anchored.md)
     compact_sections = []

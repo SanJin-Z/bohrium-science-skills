@@ -9,13 +9,11 @@ Parse real scientific PDFs into structured, source-traceable deliverables withou
 
 ## When to Use
 
-Use this skill whenever a task requires extracting, structuring, or auditing scientific PDFs (especially two-column papers, complex tables, numbered equations/Greek symbols, sub/superscript chemical formulas and citation links, section hierarchies, footnotes, references, or scanned/defective PDFs) with verifiable `[[p.N]]` page anchors and honest uncertainty reporting.
+Use for extracting, structuring, or auditing scientific PDFs—especially multi-column layouts, complex tables, equations/symbols, section hierarchies, notes/references, and scans—with `[[p.N]]` anchors and explicit uncertainty.
 
 ## When NOT to Use
 
-Do **NOT** trigger this skill when:
-- The task only asks for academic language polishing, translation without PDF structural parsing, or bibliography formatting from `.bib`/`.ris` inputs without PDF extraction (use the corresponding reading/writing skill instead).
-- The task asks to interpret scientific results visually from raw plots/micrographs beyond structural caption/table extraction, or to crack/bypass encrypted PDFs without a user-supplied password.
+Do not use for translation/polishing without structural parsing, bibliography-only inputs, scientific interpretation of images, or bypassing encryption.
 
 ## Runtime Contract & Budget Discipline
 
@@ -36,11 +34,7 @@ python3 -B /skills/weekly-skill/scripts/inspect_pdf.py \
 ```
 (If testing outside Harbor, replace `/skills/weekly-skill` with the local skill root and pass `--pdf` / `--case-json`.)
 
-Review `/app/work/triage.json` to check:
-- Available runtime backends (`fitz`, `pdfplumber`, `pypdf`, `pdftotext`, `pdftoppm`, `tesseract`, `ocrmypdf`, `qpdf`).
-- Encryption or corruption status.
-- Page-by-page classification: `native_text`, `sparse_text`, `image_only`, `blank`, or `garbled_text`.
-- Multi-column indicators and repeated running headers/footers.
+Review `/app/work/triage.json` for available PDF/OCR backends, encryption/corruption, page classes (`native_text`, `sparse_text`, `image_only`, `blank`, `garbled_text`), multi-column layout, and repeated headers/footers.
 
 ### Step 2: Run Deterministic Extraction & Write Early Partial `result.json`
 Run:
@@ -51,13 +45,7 @@ python3 -B /skills/weekly-skill/scripts/extract_pdf.py \
   --output-dir /app/output \
   --triage /app/work/triage.json
 ```
-This script:
-1. Reconstructs reading order column-by-column (handling full-width title/abstract/tables separately from two-column body blocks when geometry is available).
-2. Strips repeated running headers/footers from body prose while preserving them in `headers_footers` metadata.
-3. Emits page-anchored full text (`/app/work/full_anchored.md` with `[[p.N]]` tags and `/app/work/pages.json`).
-4. Extracts document metadata, section hierarchy, tables, numbered equations/special symbols, figure/table captions, footnotes, and references.
-5. Automatically runs OCR fallback (`pdftoppm` + `tesseract`, if available) on `image_only` pages, or records exact page ranges in `uncertainty` if OCR tools are unavailable.
-6. Writes a contract-compliant `/app/output/result.json` early so partial deliverables are safely persisted.
+The script reconstructs multi-column reading order, strips repeated headers/footers while retaining metadata, and emits `/app/work/full_anchored.md` plus `pages.json`. It extracts metadata, sections, tables, equations/symbols, captions, footnotes, and references; merges compatible, explicitly labelled adjacent-page table continuations; runs capped OCR fallback where available; and writes an early contract-compliant `/app/output/result.json` with unresolved pages recorded in `uncertainty`.
 
 ### Step 3: Targeted Refinement for Complex Tables, Equations & Scanned Pages
 Inspect `/app/work/triage.json` and `/app/output/result.json`:
@@ -73,11 +61,7 @@ python3 -B /skills/weekly-skill/scripts/verify_result.py \
   --pages-json /app/work/pages.json \
   --result /app/output/result.json
 ```
-The verifier checks:
-- Valid JSON, exact `case_id` match, and 100% presence of `output_contract` keys.
-- Presence of `status`, `sources`, `uncertainty`, and `change_records`.
-- Verbatim/normalized text hit rate for every extracted section excerpt, table caption/snippet, equation snippet, and figure caption against its claimed `[[p.N]]` source page.
-- Zero fabricated scores or ungrounded `page` references (`1 <= page <= total_pages`).
+The verifier checks JSON/contract completeness, audit keys, page bounds, and normalized source-page grounding for sections, table/figure captions, and equations. Treat any mismatch as a correction target, not as content to invent.
 
 ### Step 5: `output_contract` & Case Question Completion, Then Finalize Audit Metadata
 Before finishing, inspect `task.md` and every key declared in `/input/case.json`'s `output_contract`:
@@ -88,12 +72,7 @@ Before finishing, inspect `task.md` and every key declared in `/input/case.json`
 
 ## Handling Edge Cases (Quick Reference)
 
-See [references/edge_cases.md](references/edge_cases.md) and [references/schema_dict.md](references/schema_dict.md) for full details:
-- **Encrypted PDF:** Do not guess passwords; record `status: "partial"` or `"failed"` with `encryption: true` in `uncertainty`.
-- **Image-only / Scanned PDF:** Run `tesseract` fallback if present; mark OCR-derived pages clearly in `sources` and `uncertainty`.
-- **Garbled CID / Font Encoding (`ratio < 0.55` or control chars):** Flag affected pages in `uncertainty`, render page PNGs if critical, never hallucinate words.
-- **Multi-column Interleaving:** Prefer `fitz` block-geometry column sorting; if unavailable and `pdftotext` interleaves columns, flag affected pages in `uncertainty`.
-- **Missing Input PDF / Missing Contract Fields:** Report exact missing path/field in `status` and `uncertainty`; never invent source text from filenames or labels.
+See [references/edge_cases.md](references/edge_cases.md) and [references/schema_dict.md](references/schema_dict.md). Never guess encryption passwords, unreadable text, or missing inputs. Mark OCR-derived, garbled, multi-column fallback, and missing-source cases with exact pages/paths in `uncertainty`; render critical pages when geometry or encoding is unreliable.
 
 ## Dependencies, Scope & Limitations
 
