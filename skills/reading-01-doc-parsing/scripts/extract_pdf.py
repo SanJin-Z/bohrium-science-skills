@@ -19,9 +19,12 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from _pdf_common import (
     GREEK_MATH_RE,
+    case_questions,
+    case_specific_fields,
     classify_page_text,
     detect_running_headers_footers,
     load_case_and_pdfs,
+    normalize_output_contract,
     probe_environment,
 )
 
@@ -343,6 +346,10 @@ def _extract_fitz_page_geometry(page: Any) -> dict[str, Any]:
 
     return {
         "text": "\n\n".join(ordered_texts),
+        "blocks": [
+            {"bbox": [float(v) for v in b["bbox"]], "text": b["text"]}
+            for b in ordered_blocks
+        ],
         "lines": ordered_lines,
         "body_size": body_size,
         "page_width": pw,
@@ -560,6 +567,37 @@ def _strip_headers_footers(text: str, repeated_norms: set[str], page_num: int = 
                 continue
         kept.append(ln)
     return "\n".join(kept)
+
+
+def _build_evidence_blocks(
+    page_num: int,
+    cleaned_text: str,
+    geometry: dict[str, Any] | None,
+    repeated_norms: set[str],
+    use_geometry: bool,
+) -> list[dict[str, Any]]:
+    """Create stable page/block/bbox evidence units without duplicating page text."""
+    candidates: list[tuple[str, list[float] | None]] = []
+    if use_geometry and geometry:
+        for block in geometry.get("blocks", []):
+            text = _strip_headers_footers(block.get("text", ""), repeated_norms, page_num).strip()
+            if text:
+                bbox = [round(float(v), 3) for v in block.get("bbox", [])]
+                candidates.append((text, bbox if len(bbox) == 4 else None))
+    if not candidates:
+        for part in re.split(r"\n\s*\n", cleaned_text):
+            text = part.strip()
+            if text:
+                candidates.append((text, None))
+    return [
+        {
+            "block_id": f"p{page_num}b{block_num:03d}",
+            "page": page_num,
+            "bbox": bbox,
+            "text": text,
+        }
+        for block_num, (text, bbox) in enumerate(candidates, start=1)
+    ]
 
 
 def extract_pdf(
@@ -798,14 +836,23 @@ def extract_pdf(
                 }
             )
 
+        cleaned = cleaned.strip()
+        evidence_blocks = _build_evidence_blocks(
+            idx,
+            cleaned,
+            page_geom_map.get(idx),
+            repeated_norms,
+            use_geometry=(source_mode == backend),
+        )
         pages_data.append(
             {
                 "page": idx,
                 "class": cls,
                 "layout": col_mode,
                 "extraction_source": source_mode,
-                "char_count": len(cleaned.strip()),
-                "text": cleaned.strip(),
+                "char_count": len(cleaned),
+                "text": cleaned,
+                "blocks": evidence_blocks,
             }
         )
 
@@ -1433,6 +1480,16 @@ def extract_pdf(
             }
             for p in pages_data
         ],
+        "evidence_index": {
+            block["block_id"]: {
+                "page": block["page"],
+                "bbox": block["bbox"],
+                "quote": block["text"][:600],
+                "truncated": len(block["text"]) > 600,
+            }
+            for page in pages_data
+            for block in page.get("blocks", [])
+        },
         "pages": pages_data,
         "uncertainty": uncertainty,
     }
@@ -1444,20 +1501,49 @@ def _build_contract_result(
     pdf_paths: list[Path],
     load_notes: list[str],
 ) -> dict[str, Any]:
-    """Assemble result.json preserving case_id and all output_contract keys."""
+    """Assemble an honest draft without auto-answering case-specific questions."""
     result: dict[str, Any] = {}
-    contract = case_data.get("output_contract")
-    if isinstance(contract, dict):
-        for k, v in contract.items():
-            if isinstance(v, dict):
-                result[k] = {}
-            elif isinstance(v, list):
-                result[k] = []
-            else:
-                result[k] = ""
+    contract = normalize_output_contract(case_data.get("output_contract"))
+    for k, v in contract.items():
+        if isinstance(v, dict):
+            result[k] = {}
+        elif isinstance(v, list):
+            result[k] = []
+        else:
+            result[k] = ""
 
+    questions = case_questions(case_data)
+    answer_fields = case_specific_fields(contract)
+    parse_status = extraction.get("status", "partial")
     result["case_id"] = case_data.get("case_id", result.get("case_id", ""))
-    result["status"] = extraction.get("status", "partial")
+    result["parse_status"] = parse_status
+    result["case_status"] = (
+        "failed" if parse_status == "failed" else ("incomplete" if answer_fields else "complete")
+    )
+    result["status"] = (
+        "failed" if parse_status == "failed" else ("partial" if answer_fields else parse_status)
+    )
+    result["case_questions"] = questions
+    result["missing_information"] = [
+        {
+            "field": field,
+            "reason": "case_specific_answer_required",
+            "detail": "Answer the actual case question from source evidence; do not substitute the abstract.",
+            "questions": questions,
+        }
+        for field in answer_fields
+    ]
+    result["evidence"] = []
+    result["verification"] = {
+        "ok": False,
+        "checks": [
+            {
+                "name": "case_contract_completion",
+                "status": "pending" if answer_fields else "pass",
+                "detail": "Run verify_result.py after filling all case-specific fields and evidence.",
+            }
+        ],
+    }
     result["sources"] = [
         {
             "path": str(p),
@@ -1491,18 +1577,15 @@ def _build_contract_result(
         }
     ]
 
-    for key in ("document", "sections", "tables", "equations", "figures", "footnotes", "annotation_links", "references", "page_index"):
+    for key in (
+        "document", "sections", "tables", "equations", "figures", "footnotes",
+        "annotation_links", "references", "page_index", "evidence_index",
+    ):
         if key in extraction:
             result[key] = extraction[key]
 
-    # If output_contract defines domain-specific keys not in the default set, populate safe summary links
-    if isinstance(contract, dict):
-        for k in contract:
-            if k not in result or result[k] in ("", [], {}):
-                if "answer" in k.lower() or "summary" in k.lower() or "content" in k.lower():
-                    result[k] = extraction.get("document", {}).get("abstract") or (
-                        f"Parsed {extraction.get('document', {}).get('page_count', 0)} pages; see sections/tables/full_anchored.md."
-                    )
+    # Case-specific fields deliberately remain empty until the agent answers the
+    # actual question and attaches source evidence. The abstract is not an answer.
     return result
 
 
@@ -1557,7 +1640,11 @@ def main() -> int:
     md_lines = [f"# Page-Anchored Extraction ({pdfs[0].name if pdfs else 'none'})\n"]
     for p in pages:
         md_lines.append(f"\n[[p.{p['page']}]] ({p['class']} | {p['extraction_source']})\n")
-        md_lines.append(p["text"] + "\n")
+        for block in p.get("blocks", []):
+            md_lines.append(f"[[block={block['block_id']}; bbox={block['bbox']}]]")
+            md_lines.append(block["text"] + "\n")
+        if not p.get("blocks"):
+            md_lines.append(p["text"] + "\n")
     (args.work_dir / "full_anchored.md").write_text("\n".join(md_lines), encoding="utf-8")
 
     result_obj = _build_contract_result(case_data, extraction, pdfs, load_notes)
@@ -1602,8 +1689,13 @@ def main() -> int:
     out_md_lines.extend(["", "## Page-Anchored Full Text", ""])
     for p in pages:
         out_md_lines.append(f"### [[p.{p['page']}]] ({p['class']} | {p['extraction_source']})")
-        out_md_lines.append(p["text"])
-        out_md_lines.append("")
+        for block in p.get("blocks", []):
+            out_md_lines.append(f"<!-- evidence: {block['block_id']}; bbox={block['bbox']} -->")
+            out_md_lines.append(block["text"])
+            out_md_lines.append("")
+        if not p.get("blocks"):
+            out_md_lines.append(p["text"])
+            out_md_lines.append("")
     (args.output_dir / "parsed_document.md").write_text("\n".join(out_md_lines), encoding="utf-8")
 
     print(

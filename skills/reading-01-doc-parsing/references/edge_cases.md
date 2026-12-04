@@ -24,6 +24,17 @@
 ## 5. Complex / Merged / Multi-Page Tables
 - **Action:** Prefer `pdfplumber` or `fitz.find_tables()` and pair grids with `Table N` / `表 N` captions and pages. For an explicit adjacent-page continuation with matching table number and compatible columns, merge rows in source order and set `page_end`; omit a repeated header but retain a numeric first row as data flagged by `header_uncertain`. Keep ambiguous layouts separate with `continued_from_page`. Verify merged/spanning cells against rendered PNGs rather than filling blank cells speculatively.
 
-## 6. Budget / Timeout Salvage
+## 6. Case Answer Missing or Not Reported
+- Never fill `answer`, `summary`, or other case-specific fields with the abstract merely to make them nonempty.
+- If the answer is present, retrieve the exact block, answer the question, and attach `field/page/block_id/bbox/quote` evidence. Numbers in the answer must appear in the cited evidence.
+- If the answer is absent, leave the value empty or `null` and record a terminal `missing_information` reason with searched pages. The verifier accepts this as `case_status: blocked` and `status: partial`, not as complete.
+
+## 7. Evidence or Status Verification Failure
+- A contract key's presence does not imply completion. `case_status: complete` requires validated case answers and exact evidence.
+- A quotation must be a contiguous substring of the cited block/page. Do not normalize, translate, or paraphrase text inside `quote`.
+- `verify_result.py` writes the actual report to `verification.json` and derives statuses from checks. A failing final verification cannot be described as completed.
+
+## 8. Budget / Timeout Salvage
 - Always keep the initial `extract_pdf.py` output in `/app/output/result.json` before attempting any slow per-page visual inspection or OCR loop.
 - Cap automatic OCR fallback per run (`--max-ocr-pages`, default `12`) so the 900s container budget is never exhausted.
+- Reserve time for case answering and final verification. If time runs out, preserve an honest incomplete or blocked result rather than an unsupported success.

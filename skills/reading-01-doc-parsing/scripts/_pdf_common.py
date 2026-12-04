@@ -19,6 +19,77 @@ GREEK_MATH_RE = re.compile(r"[α-ωΑ-Ω∑∏∫∂∇√∞≈≠≤≥±×÷�
 PYTHON_MODULES = ("fitz", "pdfplumber", "pypdf", "PyPDF2", "pdfminer")
 CLI_TOOLS = ("pdfinfo", "pdftotext", "pdftoppm", "tesseract", "ocrmypdf", "qpdf", "mutool")
 
+# Fields supplied by deterministic parsing or the audit trail. Any additional
+# output_contract field is treated as case-specific and needs a real answer.
+STRUCTURED_RESULT_KEYS = frozenset({
+    "document", "sections", "tables", "equations", "figures", "footnotes",
+    "annotation_links", "references", "page_index", "evidence_index",
+})
+AUDIT_RESULT_KEYS = frozenset({
+    "case_id", "status", "parse_status", "case_status", "sources", "uncertainty",
+    "change_records", "case_questions", "missing_information", "evidence", "verification",
+})
+
+
+def case_questions(case_data: dict[str, Any]) -> list[str]:
+    """Collect explicit case questions without inventing questions from field names."""
+    questions: list[str] = []
+    for key in ("question", "questions", "task", "prompt", "instruction", "instructions"):
+        value = case_data.get(key)
+        values = value if isinstance(value, list) else [value]
+        for item in values:
+            if isinstance(item, str) and item.strip():
+                questions.append(item.strip())
+            elif isinstance(item, dict):
+                for subkey in ("question", "prompt", "instruction"):
+                    if isinstance(item.get(subkey), str) and item[subkey].strip():
+                        questions.append(item[subkey].strip())
+                        break
+    return list(dict.fromkeys(questions))
+
+
+def normalize_output_contract(raw_contract: Any) -> dict[str, Any]:
+    """Normalize dict, list, or {"fields": [...]} output_contract specifications."""
+    if isinstance(raw_contract, dict):
+        fields = raw_contract.get("fields")
+        if isinstance(fields, list) and len(raw_contract) <= 2:
+            out: dict[str, Any] = {}
+            for item in fields:
+                if isinstance(item, str) and item.strip():
+                    out[item.strip()] = ""
+                elif isinstance(item, dict):
+                    key = item.get("name") or item.get("key") or item.get("field")
+                    if isinstance(key, str) and key.strip():
+                        out[key.strip()] = ""
+            if out:
+                return out
+        return raw_contract
+    if isinstance(raw_contract, list):
+        out = {}
+        for item in raw_contract:
+            if isinstance(item, str) and item.strip():
+                out[item.strip()] = ""
+            elif isinstance(item, dict):
+                key = item.get("name") or item.get("key") or item.get("field")
+                if isinstance(key, str) and key.strip():
+                    out[key.strip()] = ""
+        return out
+    return {}
+
+
+def case_specific_fields(contract: Any) -> list[str]:
+    """Return contract fields that deterministic parsing must not auto-answer."""
+    norm = normalize_output_contract(contract)
+    return [
+        key for key in norm
+        if key not in STRUCTURED_RESULT_KEYS and key not in AUDIT_RESULT_KEYS
+    ]
+
+
+def empty_value(value: Any) -> bool:
+    """Treat null and empty containers/strings as unfilled, preserving 0 and False."""
+    return value is None or value == "" or value == [] or value == {}
+
 
 def is_cjk(ch: str) -> bool:
     return bool(CJK_RE.match(ch))

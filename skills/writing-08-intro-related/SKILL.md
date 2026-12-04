@@ -1,64 +1,77 @@
 ---
 name: writing-08-intro-related
-description: Draft and audit Introduction and Related Work sections with grouped comparative synthesis matrices, literature-derived research gaps, verifiable contribution mapping, and zero hallucinated citations.
+description: Draft, revise, and audit Introduction and Related Work sections with multi-format literature fusion, grouped comparative synthesis matrices, literature-derived research gaps, verifiable contribution-to-anchor mapping, and zero hallucinated citations.
 ---
 
 # Writing 08: Introduction & Related Work Writing
 
-Draft logically cohesive Introduction and Related Work sections grounded strictly in supplied literature and actual method/experiment facts, moving from domain constraints to grouped comparative related work, literature-derived research gaps, and verifiable contributions. Supports English and Chinese manuscripts, numeric (`[1]`, `[R1]`) and author-year citations, and JSON / BibTeX (`.bib`) / Markdown (`.md`) reference inputs.
+Draft or revise grounded Introduction and Related Work sections from supplied literature (`.json`, `.bib`, `.ris`, CSL-JSON, bibliographic `.csv`/`.tsv`, `.md` notes) and project manuscripts/facts (`.md`, `.tex`, `.docx`, optional `.pdf`), preserving provenance, grouping routes comparatively, and aligning every contribution to verified evidence.
 
 ## When to Use
 
-Use this skill whenever planning or drafting grounded Introduction and Related Work sections from supplied literature notes/BibTeX and actual project contributions.
+Use this skill whenever planning, drafting, or revising Introduction and/or Related Work sections from supplied literature and actual method/experiment facts.
 
 ## When NOT to Use
 
 Do **NOT** trigger this skill when:
-- No reference literature or `our_work` facts are supplied (report `missing_inputs`), or when the task only asks for Methods/Experiments drafting (`writing-09`) or prose polishing (`writing-02`).
+- No literature, project context (`our_work`), manuscript/PDF, or task instructions are supplied (`ingest` writes `status: "failed"`, records `uncertainty`, and exits `1`).
+- The task only needs Methods/Experiments drafting (`writing-09`), pure prose polishing (`writing-02`), bibliography formatting (`writing-04`), or LaTeX build debugging (`writing-13`).
 
 ## Runtime Contract & Budget Discipline
 
-- **Inputs:** `/input/case.json`, `task.md`, supplied reference papers/notes (`.json`, `.bib`, or `.md`), and current paper method/results summary (`our_work`) under `/input/`.
-- **Working directory:** `/app/work` (`synthesis_matrix.json`).
-- **Deliverable:** `/app/output/result.json` (`introduction_text`, `related_work_text`, `synthesis_matrix`, `research_gaps`, `contributions`, `citation_map`, `case_id`, `output_contract`, `status`, `sources`, `uncertainty`, `change_records`).
-- **Honest Failure / Partial Handling:** If no references and no `our_work` are provided, `plan_intro_related.py` refuses to fabricate citations, writes `status: "failed"` with `uncertainty` explaining `missing_inputs`, and exits `1`. Missing limitations or unaligned contributions produce `status: "partial"` with explicit `uncertainty` entries.
+- **Inputs & Deliverables:** Read `/input/case.json`, `task.md`, and supplied files under `/input/`. Work in `/app/work` (`synthesis_matrix.json`, `writing_plan.md`); deliver `/app/output/result.json` preserving `case_id`, all `output_contract` keys at root (auto-mirrored aliases supported without adding unrequested wrapper keys), `status`, `sources`, `uncertainty`, and `change_records`.
+- **Budget & Anti-Early-Stop:** Target 6–12 requests (hard cap: 64 requests / 900s / 16k output tokens). `ingest` sets `status: "in_progress"` so early stops fail `--strict`; save `--status partial` early on large corpora. If Office/LaTeX output is requested, also render real PDF/PNG previews.
 
 ## 5-Step Workflow
 
-### Step 1: Build Comparative Literature Synthesis Matrix
+### Step 1: Read Contract & Ingest Sources
+Inspect `/input/case.json` (`output_contract`, target language, citation style) and `task.md` first, then run:
 ```bash
-python3 /skills/weekly-skill/scripts/plan_intro_related.py \
-  --case-json /input/case.json \
-  --work-dir /app/work \
-  --output-dir /app/output
+python3 /skills/weekly-skill/scripts/plan_intro_related.py ingest \
+  --case-json /input/case.json --work-dir /app/work --output-dir /app/output
 ```
-Pass `--input <path>` to load an explicit `.json`, `.bib`, or `.md` literature file when not embedded in `case.json`. Groups supplied references along shared axes (`problem_setting`, `method_family`, `data_and_eval`, `limitation`) instead of chronological listing, preserves optional metadata (`authors`, `year`, `venue`, `conclusion`), and records candidate gaps & contributions.
+(Pass `--input <path>` for an explicit literature file or `--draft <path>` for an existing draft.) Inspect `/app/work/writing_plan.md` first (and `/app/work/synthesis_matrix.json` when detailed fields are needed) for `discovered_anchors`, `unclassified_needs_grouping` refs, and any `unparsed_pdfs` in `uncertainty`.
 
-### Step 2: Draft Introduction (4-Move Structure)
-Write `introduction_text`: (1) concrete domain problem & technical constraints (`our_work.background` / `constraints`); (2) why existing routes fall short (referencing grouped limitations); (3) explicit research gap derived directly from cited limitations; (4) verifiable contributions matching supplied results without overclaiming.
+### Step 2: Draft Introduction (4-Move) & Grouped Comparative Related Work
+Write `/app/work/draft_intro_related.json` (or edit `/app/output/result.json` directly) following [references/writing_rubric.md](references/writing_rubric.md):
+- **Introduction (4-Move):** (1) concrete domain problem & constraints (no empty `"in recent years..."` fillers); (2) grouped limitations of prior routes; (3) explicit `research_gaps` derived from cited limitations (`derived_from_ref`/`derived_from_refs`); (4) verifiable `contributions` paired with real `evidence_anchor`s without overclaiming.
+- **Related Work:** Group by `method_family`/thematic axes (`problem_setting`, `data_and_eval`, `applicability`, `limitation`), compare trade-offs across groups, mark author syntheses explicitly as `[Author Judgment]` / `作者判断`, and align with the derived gaps.
 
-### Step 3: Draft Grouped Comparative Related Work
-Write `related_work_text`: organize literature by thematic/methodological groups, compare trade-offs across shared evaluation dimensions, and highlight how the present work addresses the gap.
+### Step 3: Compile & Sync Export
+```bash
+python3 /skills/weekly-skill/scripts/plan_intro_related.py export \
+  --draft /app/work/draft_intro_related.json --matrix /app/work/synthesis_matrix.json \
+  --case-json /input/case.json --output-dir /app/output --status completed
+```
+(Use `--status partial` when inputs/PDFs are incomplete; pass `--result /app/output/result.json` if editing `result.json` directly. Recomputes `comparison_table_md`, `gap_to_contribution_map`, `citation_coverage`, and contract aliases non-destructively.)
 
-### Step 4: Audit Citation Grounding & 4-Pillar Structure (`verify_intro_related.py`)
+### Step 4: Audit Grounding & Strict Gate (`verify_intro_related.py --strict`)
 ```bash
 python3 /skills/weekly-skill/scripts/verify_intro_related.py \
-  --case-json /input/case.json \
-  --matrix /app/work/synthesis_matrix.json \
-  --result /app/output/result.json \
-  --strict
+  --case-json /input/case.json --matrix /app/work/synthesis_matrix.json \
+  --result /app/output/result.json --strict
 ```
-Verifies every in-text citation (including multi-citations `[1, 2]` and author-year forms) maps to a supplied reference (0 hallucinated citations), validates `research_gaps[].derived_from_ref`, checks all 4 pillars, and under `--strict` fails on unsupported overclaim phrasing (EN/ZH) or unaligned contributions (`pending` / empty `evidence_anchor`).
+Verifies zero hallucinated citations across bracket/range/EN-ZH author-year/LaTeX/superscript forms, rejects fabricated `citation_map` entries and linked year mismatches, blocks orphan gap refs, untouched scaffolds, hard overclaims, and unaligned/contradictory anchors (`Table 99`), and prints top-3 `suggestions` on errors.
 
-### Step 5: `output_contract` & Case Question Completion, Then Finalize Audit Metadata
-Inspect `task.md` and every key in `/input/case.json`'s `output_contract`; populate all declared keys without ungrounded citations or overclaims, record literature gaps in `uncertainty` and `change_records`, and re-run `verify_intro_related.py --strict` after any final edit.
+### Step 5: Finalize `output_contract` & Audit Metadata
+Confirm every key in `task.md` and `/input/case.json`'s `output_contract` is populated without placeholders, review non-blocking `warnings` (clichés, weak grouping, ungrounded numbers), keep unresolved gaps in `uncertainty`, and re-run `verify_intro_related.py --strict` after any final edit.
+
+## Validation
+
+- Re-run `verify_intro_related.py --strict` after final edits and confirm `"ok": true` (`0` errors).
+- Verify `status` (`completed`/`partial`/`failed`), `case_id`, all declared `output_contract` keys at root, 1:1 `derived_from_refs` gap provenance, and `evidence_anchor` alignment.
+- Check that no ungrounded citations, year mismatches, `Table 99` anchors, or hard overclaims remain in Introduction or Related Work prose.
+
+## Failure Modes
+
+| Symptom | Action |
+|---|---|
+| `status: "in_progress"` or empty `output_contract` key | Populate answers/prose and run `export --status completed` (or `partial`), then re-verify. |
+| Hallucinated cite or author-year mismatch | Replace with an existing key from `synthesis_matrix.json` / `suggestions`. |
+| Unreadable PDF or missing source files | Keep limits in `uncertainty`; use `--status partial` (`--status failed` if inputs empty). |
+| Budget nearly exhausted (64 req / 900s) | Save verified `--status partial` deliverable early with unresolved refs/gaps noted. |
 
 ## Dependencies, Scope & Limitations
 
-- **Baseline runtime:** Python 3.9+ standard library only.
-- **Limits:** Refuses to invent citations when inputs are missing; requires Step 2–3 agent prose refinement grounded strictly in `synthesis_matrix.json`.
-
-## References
-- [references/schema_dict.md](references/schema_dict.md)
-- [references/edge_cases.md](references/edge_cases.md)
-- [examples/minimal_example.md](examples/minimal_example.md)
+- **Runtime:** Python 3.9+ stdlib (`.docx` via `zipfile`/`xml.etree`; `.pdf` optional `pdftotext`/`fitz`/`pypdf`); scripts handle fusion/verification while Step 2 refines prose & unclassified refs.
+- [references/writing_rubric.md](references/writing_rubric.md) · [references/schema_dict.md](references/schema_dict.md) · [references/edge_cases.md](references/edge_cases.md) · [examples/minimal_example.md](examples/minimal_example.md)

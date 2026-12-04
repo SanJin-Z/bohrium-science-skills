@@ -1,43 +1,44 @@
 ---
 name: reading-01-doc-parsing
-description: Structured scientific PDF parsing with page-level triage, multi-column reading-order reconstruction, header/footer stripping, table/equation/caption extraction, OCR fallback, and verbatim page-anchor verification for Harbor reading tasks.
+description: Structured scientific PDF parsing and evidence-anchored case answering with multi-column reading-order reconstruction, table/equation/caption extraction, OCR fallback, block-level page/bbox provenance, and strict answer-contract verification for Harbor reading tasks.
 ---
 
 # Reading 01: Scientific PDF Document Parsing
 
-Parse real scientific PDFs into structured, source-traceable deliverables without fabricating missing or unreadable content.
+Parse real scientific PDFs into structured, source-traceable deliverables and answer the actual case questions without fabricating missing or unreadable content.
 
 ## When to Use
 
-Use for extracting, structuring, or auditing scientific PDFs—especially multi-column layouts, complex tables, equations/symbols, section hierarchies, notes/references, and scans—with `[[p.N]]` anchors and explicit uncertainty.
+Use for extracting, structuring, auditing, or answering questions from scientific PDFs—especially multi-column layouts, complex tables, equations/symbols, section hierarchies, notes/references, and scans—with `page + block_id + bbox + quote` evidence and explicit uncertainty.
 
 ## When NOT to Use
 
-Do not use for translation/polishing without structural parsing, bibliography-only inputs, scientific interpretation of images, or bypassing encryption.
+Do not use for translation/polishing without structural parsing, bibliography-only inputs, scientific interpretation of images, numerical reproduction without a parsing deliverable, or bypassing encryption.
 
 ## Runtime Contract & Budget Discipline
 
-- **Inputs:** `/input/case.json`, `task.md`, and `environment/resources.yaml` (if present). PDF parsing receives the actual PDF without any pre-extracted answer layer.
-- **Working directory:** `/app/work` (store triage reports, page JSONs, rendered images, OCR intermediates here).
-- **Deliverable directory:** `/app/output/result.json` (must preserve `case_id` and every field declared in `output_contract`, plus honest `status`, `sources`, `uncertainty`, and `change_records`).
-- **Budget guard:** 64 model requests / 900 seconds max. Execute the deterministic Python scripts below first to finish triage + extraction in 1–2 tool turns, write an honest draft `/app/output/result.json` immediately, then spend remaining turns refining high-value tables/formulas or inspecting rendered PNGs of problematic pages.
+- **Inputs:** `/input/case.json`, `task.md`, and `environment/resources.yaml` (if present). Read the actual PDF and actual questions; labels are not source content.
+- **Working directory:** `/app/work` for triage, page/block JSON, retrieval results, rendered images, and OCR intermediates.
+- **Deliverables:** `/app/output/result.json`, `parsed_document.md`, and `verification.json`. Preserve `case_id` and every `output_contract` field, plus honest `status`, `parse_status`, `case_status`, `sources`, `uncertainty`, `missing_information`, `evidence`, and `change_records`.
+- **Budget guard:** 64 model requests / 900 seconds. Run deterministic extraction first, save an honest partial draft immediately, then answer case fields and refine high-value pages. Never spend the whole budget parsing while leaving the actual questions unanswered.
 
-## 5-Step Execution Workflow
+## 6-Step Execution Workflow
 
-### Step 1: Inspect Input Contract & Probe Available PDF/OCR Tools
-Read `/input/case.json` and `task.md` directly. Locate the target PDF path(s) and check `output_contract`. Then run:
+### Step 1: Inspect the Case Contract and PDF Tools
+
+Read `/input/case.json` and `task.md`. List the exact questions, required filenames, and every `output_contract` key. Then run:
+
 ```bash
 python3 -B /skills/weekly-skill/scripts/inspect_pdf.py \
   --case-json /input/case.json \
   --work-dir /app/work \
   --resources-yaml environment/resources.yaml
 ```
-(If testing outside Harbor, replace `/skills/weekly-skill` with the local skill root and pass `--pdf` / `--case-json`.)
 
-Review `/app/work/triage.json` for available PDF/OCR backends, encryption/corruption, page classes (`native_text`, `sparse_text`, `image_only`, `blank`, `garbled_text`), multi-column layout, and repeated headers/footers.
+Review `/app/work/triage.json` for backends, encryption/corruption, page classes, multi-column layout, and repeated headers/footers. Outside Harbor, replace `/skills/weekly-skill` with the loaded Skill directory.
 
-### Step 2: Run Deterministic Extraction & Write Early Partial `result.json`
-Run:
+### Step 2: Extract and Save an Honest Draft
+
 ```bash
 python3 -B /skills/weekly-skill/scripts/extract_pdf.py \
   --case-json /input/case.json \
@@ -45,38 +46,96 @@ python3 -B /skills/weekly-skill/scripts/extract_pdf.py \
   --output-dir /app/output \
   --triage /app/work/triage.json
 ```
-The script reconstructs multi-column reading order, strips repeated headers/footers while retaining metadata, and emits `/app/work/full_anchored.md` plus `pages.json`. It extracts metadata, sections, tables, equations/symbols, captions, footnotes, and references; merges compatible, explicitly labelled adjacent-page table continuations; runs capped OCR fallback where available; and writes an early contract-compliant `/app/output/result.json` with unresolved pages recorded in `uncertainty`.
 
-### Step 3: Targeted Refinement for Complex Tables, Equations & Scanned Pages
-Inspect `/app/work/triage.json` and `/app/output/result.json`:
-- If `tables` show merged cells, multi-page continuations, or heuristic text-grid fallback on critical tables, render only those specific pages (e.g., `pdftoppm -png -r 150 -f <N> -l <N> <pdf> /app/work/img/p`) and verify/refine cell alignment against the rendered image.
-- If `equations` contain broken Unicode / missing sub- or superscripts, check the rendered page image and record both the clean LaTeX/Unicode representation and any unresolvable characters in `uncertainty`.
-- If `sparse_text` / `garbled_text` / `image_only` pages could not be OCR'd cleanly, mark those exact `[[p.N]]` ranges as unverified in `uncertainty` rather than guessing content.
+The extractor reconstructs reading order, removes running headers/footers, extracts structured elements, performs capped OCR fallback, and writes page/block/bbox units to `pages.json` and `evidence_index`. Case-specific contract fields deliberately remain unfilled: **the abstract is never an automatic answer**. The initial draft has `case_status: "incomplete"` when question-answering is still required.
 
-### Step 4: Independent Verification (`verify_result.py`)
-Always run the independent verifier after your final edit to `/app/output/result.json`:
+### Step 3: Retrieve Evidence for Each Actual Question
+
+Run retrieval using questions from `case.json`; repeat with `--question` for questions found only in `task.md`:
+
+```bash
+python3 -B /skills/weekly-skill/scripts/query_evidence.py \
+  --case-json /input/case.json \
+  --pages-json /app/work/pages.json \
+  --output /app/work/evidence_retrieval.json \
+  --topk 6
+```
+
+Inspect the returned blocks and, for tables/formulas or weak retrieval, the rendered source page. Search again with exact symbols, numbers, units, captions, or synonyms when needed. Retrieval ranking is only a navigation aid; it does not establish that a passage answers the question.
+
+### Step 4: Fill the Case Contract and Bind Every Answer to Evidence
+
+Populate every case-specific `output_contract` field at the result root from the source, not from field-name guesses. Add each answer's evidence to the root `evidence` list:
+
+```json
+{
+  "field": "answer",
+  "page": 3,
+  "block_id": "p3b004",
+  "bbox": [72.0, 210.4, 300.1, 245.8],
+  "quote": "An exact, contiguous quotation copied from this source block."
+}
+```
+
+- Keep the answer text and its evidence separate; do not substitute a generic summary or the abstract for the requested answer.
+- Each material answer field needs at least one exact quote on the cited page/block. Use multiple evidence records when the answer combines facts.
+- Every scientific number in the answer must occur in its evidence quote(s). Page/block locators are not scientific numbers.
+- For tables, verify row, column, value, unit, and page against the grid or rendered page. For formulas, preserve symbols and equation labels.
+- If the source does not report an answer, keep the contract value empty or `null` and replace the corresponding `missing_information` entry with a terminal reason such as `not_reported_in_source`, `unreadable_source`, or `not_applicable`, including the searched pages/scope. Do not invent an answer to obtain `complete` status.
+- Remove or update stale `case_specific_answer_required` entries as fields are resolved.
+
+`parse_status` describes PDF readability; `case_status` describes contract completion. They are independent. The verifier computes both and the overall `status` from actual checks.
+
+### Step 5: Refine Complex Pages Without Losing the Draft
+
+Inspect `triage.json`, `uncertainty`, and retrieved evidence:
+
+- Render only critical table/equation pages and verify cell alignment, merged cells, continuation rows, sub/superscripts, and Greek letters against the images.
+- For `sparse_text`, `garbled_text`, or `image_only` pages, record exact unresolved ranges and their impact on case answers.
+- Keep heuristic or OCR-derived content marked in `uncertainty`; never silently promote it to visually verified content.
+- After manual edits, preserve block IDs and use quotes that remain exact substrings of the cited block/page.
+
+### Step 6: Run Independent Verification and Finalize
+
 ```bash
 python3 -B /skills/weekly-skill/scripts/verify_result.py \
   --case-json /input/case.json \
   --pages-json /app/work/pages.json \
   --result /app/output/result.json
 ```
-The verifier checks JSON/contract completeness, audit keys, page bounds, and normalized source-page grounding for sections, table/figure captions, and equations. Treat any mismatch as a correction target, not as content to invent.
 
-### Step 5: `output_contract` & Case Question Completion, Then Finalize Audit Metadata
-Before finishing, inspect `task.md` and every key declared in `/input/case.json`'s `output_contract`:
-- Do not leave any `output_contract` key as an empty placeholder or script stub if the PDF contains the answer; populate every declared field from `/app/work/pages.json`, `/app/work/full_anchored.md`, or rendered page PNGs with explicit `[[p.N]]` citations.
-- Never mark `status: "completed"` while any declared `output_contract` field is empty, `null`, or left as a script placeholder; if a required item is absent or unreadable in the PDF, record the exact reason and `[[p.N]]` scope in `uncertainty` and set `status: "partial"` (or `"failed"` if unreadable).
-- Also review `/app/output/parsed_document.md` alongside `/app/output/result.json`, ensure honest `status` (`completed` / `partial` / `failed`), complete `sources`, explicit `uncertainty` entries for any skipped/OCR/garbled pages, and `change_records` summarizing script runs and manual refinements.
-- If you modify `/app/output/result.json` after Step 4, re-run `verify_result.py` so every edit passes verification.
+The verifier fails on missing contract keys, unanswered case fields, abstract substitution, missing evidence, invalid pages/blocks, non-verbatim quotes, untraceable numbers, and poor structural-anchor grounding. It writes `verification.json`, updates `result["verification"]` and `change_records`, and derives status as follows:
 
-## Handling Edge Cases (Quick Reference)
+| State | Required meaning |
+|---|---|
+| `case_status: complete` | Every case field has a validated answer and evidence; pure parsing contracts pass structural checks. |
+| `case_status: blocked` | One or more answers are honestly unavailable with terminal missing-information reasons. |
+| `case_status: incomplete` | Required answers or evidence remain unresolved; this is a failing final verification. |
+| `status: completed` | Both parsing and case completion are complete. |
+| `status: partial` | Parsing has warnings or the case is valid but blocked. |
+| `status: failed` | The source cannot be processed. |
 
-See [references/edge_cases.md](references/edge_cases.md) and [references/schema_dict.md](references/schema_dict.md). Never guess encryption passwords, unreadable text, or missing inputs. Mark OCR-derived, garbled, multi-column fallback, and missing-source cases with exact pages/paths in `uncertainty`; render critical pages when geometry or encoding is unreliable.
+A nonzero verifier exit requires correction or an explicit terminal missing-information record. If you edit `result.json` afterward, rerun verification. Do not claim a check passed unless its persisted result says so.
 
-## Dependencies, Scope & Limitations
+## Validation
 
-- **Baseline runtime:** Python 3.9+ standard library only (zero mandatory third-party packages).
-- **Auto-detected optional backends:** PyMuPDF (`fitz`, preferred for block-geometry column sorting and `find_tables`), `pdfplumber` (table extraction), `pypdf` / `PyPDF2`, Poppler (`pdfinfo`, `pdftotext`, `pdftoppm`), and `tesseract` (OCR fallback with `chi_sim+eng` / `eng`).
-- **Scope & limits:** Handles single/two-column born-digital PDFs, running header/footer removal, scanned pages via capped OCR (`--max-ocr-pages`, default `12`), and encrypted/corrupted inputs. Does not crack passwords, guarantee exact cell reconstruction for borderless/multi-page merged tables without PNG visual verification, or recover text from severe ToUnicode corruption when OCR tools are absent.
-- **Minimal example:** See [examples/minimal_example.md](examples/minimal_example.md) for a synthetic input/command/output walkthrough.
+- Re-run `verify_result.py` after final edits and confirm `verification.json` reports `"ok": true` (`status` = `completed` or honest `partial`).
+- Verify every `output_contract` key is populated at root, every answer field has exact page/block/bbox verbatim quotes, and every answer number appears in its cited quote(s).
+- Inspect `parsed_document.md` and `pages.json` / rendered PNGs to verify multi-column reading order, tables, formulas, and unparsed/OCR ranges in `uncertainty`.
+
+## Failure Modes
+
+| Symptom | Required action |
+|---|---|
+| `answer` equals the abstract | Replace it with the requested case-specific result and exact evidence. |
+| Contract field exists but is empty | Answer it, or record a terminal missing-information reason; key presence alone is insufficient. |
+| Evidence page exists but quote does not match | Copy a contiguous quote from `pages.json`; do not paraphrase inside `quote`. |
+| Answer number is absent from the quote | Add the correct source passage/table cell or remove the unsupported number. |
+| No text layer / broken glyphs | Use OCR or rendering, mark affected pages, and lower parse status honestly. |
+| Time budget is nearly exhausted | Preserve the verified partial result and identify unresolved fields/pages; never save an empty success. |
+
+## References, Dependencies & Limitations
+
+See [references/edge_cases.md](references/edge_cases.md), [references/schema_dict.md](references/schema_dict.md), and [examples/minimal_example.md](examples/minimal_example.md). Python 3.9+ standard library is sufficient for orchestration and verification. Optional auto-detected backends are PyMuPDF, pdfplumber, pypdf/PyPDF2, Poppler, and Tesseract; no network access is required.
+
+The parser handles born-digital single/two-column PDFs and capped OCR. It does not crack passwords, guarantee borderless/merged table recovery without visual verification, or recover severe encoding failures when OCR is unavailable. Retrieval is lexical and must be followed by source inspection.

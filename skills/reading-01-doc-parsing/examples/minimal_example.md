@@ -1,6 +1,6 @@
 # Minimal Illustrative Example (Not Formal Test Output)
 
-> Note: The input and output below are synthetic illustrative examples demonstrating the CLI workflow and `result.json` contract.
+> The input and output below are synthetic and abbreviated. They demonstrate the workflow and `result.json` contract; they are not formal-case results.
 
 ## 1. Illustrative Input (`/input/case.json`)
 
@@ -8,15 +8,13 @@
 {
   "case_id": "example-reading-01-demo",
   "pdf_path": "paper.pdf",
-  "question": "Extract document structure, tables, equations, and page-anchored text.",
+  "question": "What baseline score is reported in Table 1?",
   "output_contract": {
     "case_id": "",
+    "answer": "",
     "document": {},
     "sections": [],
     "tables": [],
-    "equations": [],
-    "figures": [],
-    "references": [],
     "status": "",
     "sources": [],
     "uncertainty": [],
@@ -25,96 +23,75 @@
 }
 ```
 
-## 2. Commands Executed by Agent
+## 2. Commands
 
 ```bash
-python3 /skills/weekly-skill/scripts/inspect_pdf.py \
-  --case-json /input/case.json \
-  --work-dir /app/work
+python3 -B /skills/weekly-skill/scripts/inspect_pdf.py \
+  --case-json /input/case.json --work-dir /app/work
 
-python3 /skills/weekly-skill/scripts/extract_pdf.py \
-  --case-json /input/case.json \
-  --work-dir /app/work \
-  --output-dir /app/output \
-  --triage /app/work/triage.json
+python3 -B /skills/weekly-skill/scripts/extract_pdf.py \
+  --case-json /input/case.json --work-dir /app/work --output-dir /app/output
 
-python3 /skills/weekly-skill/scripts/verify_result.py \
-  --case-json /input/case.json \
-  --pages-json /app/work/pages.json \
+python3 -B /skills/weekly-skill/scripts/query_evidence.py \
+  --case-json /input/case.json --pages-json /app/work/pages.json \
+  --output /app/work/evidence_retrieval.json
+
+python3 -B /skills/weekly-skill/scripts/verify_result.py \
+  --case-json /input/case.json --pages-json /app/work/pages.json \
   --result /app/output/result.json
 ```
 
-## 3. Illustrative Output (`/app/output/result.json`, Abbreviated)
+The extractor initially leaves `answer` empty and sets `case_status` to `incomplete`. After inspecting the retrieved table and rendered page, the agent fills the answer and exact evidence, then runs the verifier.
+
+## 3. Illustrative Verified Output (`/app/output/result.json`, Abbreviated)
 
 ```json
 {
   "case_id": "example-reading-01-demo",
+  "answer": "The reported baseline score is 72.4.",
   "status": "completed",
+  "parse_status": "completed",
+  "case_status": "complete",
+  "case_questions": ["What baseline score is reported in Table 1?"],
   "sources": [
-    {
-      "path": "/input/paper.pdf",
-      "type": "pdf",
-      "backend": "pymupdf",
-      "pages_total": 8
-    }
+    {"path": "/input/paper.pdf", "type": "pdf", "backend": "pymupdf", "pages_total": 8}
   ],
   "document": {
     "title": "Sample Scientific Paper Title",
     "page_count": 8,
-    "layout_type": "two_column",
-    "headers_footers": ["Journal of Example Studies 12 (2025)"]
+    "layout_type": "two_column"
   },
-  "sections": [
-    {
-      "id": "SEC_001",
-      "heading": "1. Introduction",
-      "level": 1,
-      "page_start": 1,
-      "page_end": 2,
-      "text_preview": "Recent studies demonstrate..."
-    }
-  ],
   "tables": [
     {
       "id": "TBL_001",
       "caption": "Table 1. Baseline comparison on benchmark datasets.",
       "page": 5,
-      "source_method": "pymupdf_find_tables",
       "headers": ["Method", "Score"],
       "rows": [["Baseline", "72.4"], ["Proposed", "86.1"]]
     }
   ],
-  "equations": [
+  "evidence": [
     {
-      "id": "EQ_001",
-      "label": "(1)",
-      "page": 3,
-      "text": "L = L_ce + λ L_reg  (1)",
-      "has_greek_or_math_symbols": true
+      "field": "answer",
+      "page": 5,
+      "block_id": "p5b003",
+      "bbox": [60.0, 300.0, 500.0, 380.0],
+      "quote": "Method Score\nBaseline 72.4\nProposed 86.1"
     }
   ],
-  "figures": [
-    {
-      "id": "FIG_001",
-      "label": "Figure 1",
-      "page": 2,
-      "caption": "Figure 1. Overview of the two-stage pipeline."
-    }
-  ],
-  "references": [
-    {
-      "index": 1,
-      "page": 8,
-      "text": "[1] Smith, A. (2024). Example reference."
-    }
-  ],
+  "missing_information": [],
   "uncertainty": [],
+  "verification": {
+    "ok": true,
+    "case_status": "complete",
+    "evidence_checked": 1,
+    "errors": []
+  },
   "change_records": [
-    {
-      "step": "extract_pdf",
-      "action": "automated_extraction",
-      "summary": "Extracted 8 pages via pymupdf; verified all anchors."
-    }
+    {"step": "extract_pdf", "action": "automated_pdf_extraction"},
+    {"step": "verify_result", "action": "independent_contract_and_evidence_verification"}
   ]
 }
 ```
+
+For an unreported value, the illustrative alternative is `answer: ""`, no fabricated evidence, and a `missing_information` record with `reason: "not_reported_in_source"` plus the searched pages. Verification then yields `case_status: "blocked"` and `status: "partial"`.

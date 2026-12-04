@@ -1,36 +1,58 @@
 # Schema Dictionary — Reading 01 Document Parsing
 
-## 1. Page Anchor Convention
-- Every page break in `/app/work/full_anchored.md` starts with `[[p.N]]` where `N` is the **1-based PDF page index**.
-- Every structured record (`sections`, `tables`, `equations`, `figures`, `footnotes`, `references`, `uncertainty`) includes `page` (or `page_start` / `page_end`) referencing the 1-based PDF page index.
+## 1. Page and Block Anchor Convention
+- Every page in `/app/work/pages.json` has a 1-based `page` number and full extracted `text`.
+- Every page contains `blocks`: stable `block_id` (`p{N}b{NNN}`), `page`, `bbox` (when geometry is available, otherwise `null`), and exact block `text`.
+- `/app/work/full_anchored.md` and `/app/output/parsed_document.md` expose the same IDs. `result.evidence_index` maps each ID to page, bbox, and a possibly truncated preview; use `pages.json` for complete exact quotes.
+- Structured records (`sections`, `tables`, `equations`, `figures`, `footnotes`, `references`, `uncertainty`) retain page fields. Case answers additionally use the root evidence records below.
 
 ## 2. Page Classification (`triage.json` & `page_index`)
 | Class | Meaning | Default Action |
 |---|---|---|
-| `native_text` | Reliable embedded text layer (`chars >= 40`, `alnum_ratio >= 0.55`, low garble score) | Extract with geometry column ordering + header/footer stripping |
-| `sparse_text` | Low text density (`10 <= chars < 40`) or high image coverage with thin text | Extract available text, flag for OCR/image check |
-| `image_only` | Fewer than 10 chars with image coverage >= 0.05 | Attempt `pdftoppm` + `tesseract` OCR fallback; else mark unreadable |
-| `garbled_text` | High non-alphanumeric ratio (`< 0.55`), PDF operator leaks, or severe CJK spacing | Flag in `uncertainty`; render PNG / OCR if tools available |
-| `blank` | Fewer than 10 chars and negligible image coverage | Record as blank page without fabricating content |
+| `native_text` | Reliable embedded text layer | Extract with geometry column ordering and header/footer stripping |
+| `sparse_text` | Low text density or high image coverage with thin text | Extract available text; flag for OCR/image check |
+| `image_only` | No usable text layer with image coverage | Attempt rendering + OCR; otherwise mark unreadable |
+| `garbled_text` | High non-alphanumeric ratio, PDF operator leaks, or severe CJK spacing | Flag, render, and use OCR where available |
+| `blank` | Negligible text and image content | Record as blank without fabricating content |
 
-## 3. Output Contract & `result.json` Fields
-The extractor reads `/input/case.json`, copies `case_id`, initializes every key in `output_contract` (mapping extracted data into matching keys where applicable and preserving all declared keys), and includes the core audit block:
+## 3. Output Contract and Completion States
+The extractor copies `case_id`, initializes every `output_contract` key, and fills only deterministic parsing/audit fields. It never turns the abstract into an answer.
 
-- `case_id` (`string`): Exact `case_id` from `/input/case.json`.
-- `status` (`"completed" | "partial" | "failed"`):
-  - `"completed"`: All pages parsed cleanly with verified anchors and contract keys.
-  - `"partial"`: Some pages are `image_only`/`garbled_text`/unverified tables or OCR is unavailable, or task completed under fallback constraints.
-  - `"failed"`: Input PDF missing, corrupted, or encrypted without decryption key.
-- `sources` (`list[object]`): Input files and extraction backends used (`path`, `type`, `backend`, `pages_total`).
-- `uncertainty` (`list[object]`): Explicit list of unreadable pages, OCR-derived pages, heuristic table extractions, or column-order warnings (`page`, `issue`, `detail`, `severity`).
-- `change_records` (`list[object]`): Chronological log of automated script runs and manual refinements (`step`, `action`, `timestamp_utc`, `summary`).
-- `document` (`object`): `title`, `authors_affiliations`, `abstract`, `page_count`, `layout_type` (`single_column` / `two_column` / `mixed` / `unknown`), `headers_footers`.
-- `sections` (`list[object]`): Hierarchical section headings (`id`, `heading`, `level`, `page_start`, `page_end`, `text_preview`, `paragraph_count`). Wrapped 2-line ALL-CAPS headings are merged automatically.
-- `tables` (`list[object]`): Extracted tables (`id`, `caption`, `page`, `source_method`, `headers`, `rows`, `notes`, optional `header_uncertain`, `page_end`, `continued_from_page`). Explicit compatible continuations are merged in row order with `page_end`; ambiguous layouts remain separate with `continued_from_page`. Degenerate vector-figure boxes are filtered out.
-- `equations` (`list[object]`): Numbered equations and special-symbol lines (`id`, `label`, `page`, `text`, `has_greek_or_math_symbols`) preserving `^{...}` / `_{...}` sub/superscript markup from PDF span geometry.
-- `figures` (`list[object]`): Detected multi-line figure captions (`id`, `label`, `page`, `caption`).
-- `footnotes` (`list[object]`): Column-bottom / rule-delimited / marker-anchored footnotes (`page`, optional `marker`, `text`).
-- `annotation_links` (`list[object]`): Explicit mappings from author or inline superscript markers (`^{1, a)}`, `^{15}`) to matching `authors_affiliations`, `footnotes`, or `references` targets (`kind`, `marker`, `anchor_text`, `target_type`, `target_text`, `page`).
-- `references` (`list[object]`): Reference entries detected in explicit or unheaded bibliography sections (`index`, `page`, `text`).
-- `page_index` (`list[object]`): Per-page triage classification, char count, column mode, and extraction source.
-- Text normalization note: span-level superscripts and subscripts detected via PDF font size and baseline `origin_y` are emitted as `^{...}` and `_{...}` (e.g., `Bi_{2}Te_{3}`, `ARPES.^{15}`).
+- `parse_status`: `completed | partial | failed`; describes source readability and parsing warnings.
+- `case_status`: `complete | incomplete | blocked | failed`; describes case-contract completion.
+  - `complete`: all case-specific fields have validated answers and evidence, or the contract only requests parsing.
+  - `incomplete`: answers/evidence remain unresolved; final verification fails.
+  - `blocked`: unavailable answers have terminal missing-information reasons; verification can pass with overall `status: partial`.
+  - `failed`: the source cannot be processed.
+- `status`: overall result. `completed` requires clean parsing plus case completion; `partial` covers parsing warnings or valid blocked cases; `failed` covers unprocessable input.
+- `case_questions`: explicit questions collected from recognized case fields; questions in `task.md` must also be handled with `query_evidence.py --question`.
+- `missing_information`: records for unavailable fields. Initial `case_specific_answer_required` entries are unresolved and fail verification. Terminal reasons include `not_reported_in_source`, `unreadable_source`, and `not_applicable`, with searched pages/scope in `detail`.
+- `verification`: the actual persisted verifier report, also written to `/app/output/verification.json`.
+
+## 4. Case Answer Evidence
+Each case-specific contract field (any field outside the deterministic structure and audit schema) must be either answered with evidence or empty with a terminal missing-information reason.
+
+Root `evidence` entries have:
+
+| Field | Requirement |
+|---|---|
+| `field` | Exact result-root contract field supported by this quote |
+| `page` | 1-based source page |
+| `block_id` | Source block ID; required when block evidence is available |
+| `bbox` | Source block coordinates when available; may be `null` for text-only/OCR fallback |
+| `quote` | Exact contiguous substring of the cited block/page, not a paraphrase |
+
+Use multiple records when an answer combines facts. Every scientific number in the answer must be traceable to its evidence quotes. `verify_result.py` rejects missing evidence, invalid pages/blocks, non-verbatim quotes, abstract substitution, and untraceable numbers.
+
+## 5. Deterministic Structure Fields
+- `sources`: input path, type, extraction backend, and page count.
+- `uncertainty`: unreadable pages, OCR-derived pages, heuristic tables, column-order warnings, and their severity.
+- `change_records`: actual extraction and verification events with timestamps.
+- `document`: title, authors/affiliations, abstract, page count, layout, and running headers/footers.
+- `sections`: hierarchical headings with page ranges and previews.
+- `tables`: caption, page, extraction method, headers, rows, notes, continuation information, and uncertainty flags.
+- `equations`: labels, page, text, and math-symbol flags, preserving detected sub/superscript markup.
+- `figures`: multi-line captions with label and page.
+- `footnotes` and `annotation_links`: notes and explicit superscript mappings with pages.
+- `references`: bibliography entries with index, page, and text.
+- `page_index`: per-page classification, layout, extraction source, and character count.
