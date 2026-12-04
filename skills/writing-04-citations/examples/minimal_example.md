@@ -1,7 +1,7 @@
 # Minimal Illustrative Example (Not Formal Test Output)
 
 ```bash
-# 1. Deduplicate, renumber (including superscripts & appendix), format, and audit
+# 1. Parse, deduplicate, and generate initial scaffold (status: "in_progress")
 python3 /skills/weekly-skill/scripts/citation_manager.py \
   --case-json /input/case.json \
   --renumber \
@@ -9,10 +9,12 @@ python3 /skills/weekly-skill/scripts/citation_manager.py \
   --work-dir /app/work \
   --output-dir /app/output
 
-# 2. Optional deterministic re-sync after manual edits to result.json
+# 2. Apply any citation edits/resolutions and finalize sync (status: "completed"/"partial")
 python3 /skills/weekly-skill/scripts/citation_manager.py \
   --mode sync \
   --case-json /input/case.json \
+  --renumber \
+  --style gbt7714 \
   --work-dir /app/work \
   --output-dir /app/output \
   --result /app/output/result.json
@@ -30,7 +32,6 @@ python3 /skills/weekly-skill/scripts/verify_citations.py \
   "case_id": "example-citations-04",
   "status": "completed",
   "deduplication_merges": [{"dropped_key": "2", "kept_key": "1", "basis": "exact_doi:10.1000/a", "matched_fields": ["doi"]}],
-  "suspected_duplicates": [],
   "formatted_bibliography": [
     "[1] SMITH A. Alpha Model[J]. J. Sci, 2022. DOI:10.1000/a."
   ],

@@ -63,6 +63,10 @@ NON_AUTHOR_WORDS = {
     "thursday", "friday", "saturday", "sunday", "model", "version", "release",
     "year", "since", "during", "after", "before", "about", "around", "circa",
     "spring", "summer", "autumn", "fall", "winter", "benchmark", "dataset",
+    "china", "usa", "beijing", "shanghai", "london", "paris", "tokyo", "boston",
+    "chicago", "berlin", "oxford", "cambridge", "springer", "elsevier", "wiley",
+    "nature", "science", "cell", "lancet", "arxiv", "github", "zenodo",
+    "figshare", "preprint", "press", "edition", "revised", "updated", "accessed",
 }
 
 KNOWN_UPPER_ACR_TOKENS = {
@@ -469,6 +473,8 @@ def parse_bibtex_with_diagnostics(text: str) -> tuple[list[dict[str, Any]], list
             cleaned_val = clean_latex_text(raw_val)
             if fname == "pages":
                 cleaned_val = clean_pages(cleaned_val)
+            elif fname == "abstract" and len(cleaned_val) > 300:
+                cleaned_val = cleaned_val[:300]
             fields[fname] = cleaned_val
 
         venue = (
@@ -565,7 +571,8 @@ def parse_csl_json(text: str) -> tuple[list[dict[str, Any]], list[dict[str, str]
         rf: dict[str, str] = {}
         for ck, rk in (("volume", "volume"), ("issue", "number"), ("abstract", "abstract"), ("note", "note"), ("publisher", "publisher")):
             if item.get(ck):
-                rf[rk] = str(item[ck])
+                val_s = str(item[ck])
+                rf[rk] = val_s[:300] if rk == "abstract" and len(val_s) > 300 else val_s
         if item.get("page"):
             rf["pages"] = clean_pages(str(item["page"]))
         venue = str(item.get("container-title") or item.get("publisher") or "").strip()
@@ -648,7 +655,8 @@ def _flush_ris_record(cur: dict[str, Any], idx: int) -> dict[str, Any]:
     raw_fields: dict[str, str] = {}
     for src_k, dst_k in (("volume", "volume"), ("number", "number"), ("abstract", "abstract"), ("note", "note"), ("publisher", "publisher")):
         if cur.get(src_k):
-            raw_fields[dst_k] = cur[src_k]
+            val_s = str(cur[src_k])
+            raw_fields[dst_k] = val_s[:300] if dst_k == "abstract" and len(val_s) > 300 else val_s
     sp = cur.get("start_page", "")
     ep = cur.get("end_page", "")
     if sp and ep:
@@ -804,7 +812,7 @@ def parse_endnote(text: str) -> list[dict[str, Any]]:
             elif tag == "U":
                 cur["url"] = val
             elif tag == "X":
-                cur["raw_fields"]["abstract"] = val
+                cur["raw_fields"]["abstract"] = val[:300] if len(val) > 300 else val
             elif tag == "F":
                 cur["key"] = val
     flush()
@@ -1456,13 +1464,20 @@ def audit_claim_citation_alignment(
         if not cited_keys:
             continue
 
-        # Check explicit EN or ZH narrative surname + year near \cite or [n] or ^{n}
+        # Check explicit EN or ZH narrative surname + year against immediately adjacent citation group
+        cite_group_pat = (
+            r"(?P<cgrp>(?:\\(?:cite[a-zA-Z*]*|textcite|parencite|autocite|footcite|nocite)\s*(?:\[[^\]]*\]\s*)*\{[^}]+\})"
+            r"|(?:\^\{\d+(?:\s*[-–—,]\s*\d+)*\})|(?:\^\[\d+(?:\s*[-–—,]\s*\d+)*\])"
+            r"|(?:<sup>\s*\[?\d+(?:\s*[-–—,]\s*\d+)*\]?\s*</sup>)"
+            r"|(?:\\textsuperscript\{\s*\[?\d+(?:\s*[-–—,]\s*\d+)*\]?\s*\})"
+            r"|(?:\[\d+(?:\s*[-–—,]\s*\d+)*\]))"
+        )
         en_cue = re.search(
-            r"\b([A-Z][A-Za-zÀ-ÖØ-öø-ÿ'-]{1,30})(?:\s+et\s+al\.)?\s*\(((?:19|20)\d{2})\)[^{.\n!?\[\]]{0,25}(?:\\cite|\[|\^|<sup>)",
+            rf"\b([A-Z][A-Za-zÀ-ÖØ-öø-ÿ'-]{{1,30}})(?:\s+et\s+al\.)?\s*\(((?:19|20)\d{{2}})\)[^{{.\n!?\[\]]{{0,25}}{cite_group_pat}",
             sent,
         )
         zh_cue = re.search(
-            r"([\u4e00-\u9fff]{2,4}?)\s*等?\s*[（(]((?:19|20)\d{2})[）)][^。！？\n\[\]]{0,15}(?:\\cite|\[|\^|<sup>)",
+            rf"([\u4e00-\u9fff]{{2,4}}?)\s*等?\s*[（(]((?:19|20)\d{{2}})[）)][^。！？\n\[\]]{{0,15}}{cite_group_pat}",
             sent,
         )
         for cue in (en_cue, zh_cue):
@@ -1473,20 +1488,28 @@ def audit_claim_citation_alignment(
             if CJK_RE.search(cue_sur) and cue_sur.endswith("等") and len(cue_sur) >= 3:
                 cue_sur = cue_sur[:-1]
             cue_yr = cue.group(2)
-            for ck in cited_keys:
-                ent = entry_map.get(ck)
-                if not ent:
-                    continue
-                ent_sur = first_author_surname(ent)
-                ent_yr = str(ent.get("year", "")).strip()
-                if (ent_sur and ent_sur != cue_sur) or (ent_yr and ent_yr != cue_yr):
-                    mismatches.append({
-                        "issue": "citation_metadata_mismatch",
-                        "key": ck,
-                        "prose_cue": f"{cue_sur} ({cue_yr})",
-                        "entry_cue": f"{ent_sur or '?'} ({ent_yr or '?'})",
-                        "sentence": sent[:180],
-                    })
+            adj_raw = cue.group("cgrp")
+            adj_keys: list[str] = []
+            for grp in LATEX_CITE_RE.findall(adj_raw):
+                adj_keys.extend(k.strip() for k in grp.split(",") if k.strip())
+            adj_keys.extend(extract_all_numeric_cite_keys(adj_raw))
+            adj_ents = [(ck, entry_map[ck]) for ck in adj_keys if ck in entry_map]
+            if not adj_ents:
+                continue
+            any_match = any(
+                (not first_author_surname(ent) or first_author_surname(ent) == cue_sur)
+                and (not str(ent.get("year", "")).strip() or str(ent.get("year", "")).strip() == cue_yr)
+                for _, ent in adj_ents
+            )
+            if not any_match:
+                first_ck, first_ent = adj_ents[0]
+                mismatches.append({
+                    "issue": "citation_metadata_mismatch",
+                    "key": first_ck,
+                    "prose_cue": f"{cue_sur} ({cue_yr})",
+                    "entry_cue": f"{first_author_surname(first_ent) or '?'} ({str(first_ent.get('year', '')).strip() or '?'})",
+                    "sentence": sent[:180],
+                })
 
         # Claim-to-entry topical lexical overlap audit on substantive sentences (strip cite keys first)
         sent_prose = LATEX_CITE_RE.sub(" ", sent)

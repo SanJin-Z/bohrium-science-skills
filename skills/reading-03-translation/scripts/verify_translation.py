@@ -156,6 +156,34 @@ def _normalize_citation(cite: str) -> str:
     return s
 
 
+def _normalize_contract_dict(raw_contract: Any) -> dict[str, Any]:
+    if isinstance(raw_contract, dict):
+        fields = raw_contract.get("fields")
+        if isinstance(fields, list) and len(raw_contract) <= 2:
+            out: dict[str, Any] = {}
+            for item in fields:
+                if isinstance(item, str) and item.strip():
+                    out[item.strip()] = ""
+                elif isinstance(item, dict):
+                    k = item.get("name") or item.get("key") or item.get("field")
+                    if isinstance(k, str) and k.strip():
+                        out[k.strip()] = ""
+            if out:
+                return out
+        return raw_contract
+    if isinstance(raw_contract, list):
+        out = {}
+        for item in raw_contract:
+            if isinstance(item, str) and item.strip():
+                out[item.strip()] = ""
+            elif isinstance(item, dict):
+                k = item.get("name") or item.get("key") or item.get("field")
+                if isinstance(k, str) and k.strip():
+                    out[k.strip()] = ""
+        return out
+    return {}
+
+
 def verify_translation(
     case_path: Path, segments_path: Path, glossary_path: Path | None, result_path: Path
 ) -> dict[str, Any]:
@@ -166,13 +194,14 @@ def verify_translation(
         return {"ok": False, "errors": [f"Missing result.json: {result_path}"], "warnings": []}
 
     result = json.loads(result_path.read_text(encoding="utf-8"))
+    contract_norm: dict[str, Any] = {}
     if case_path.is_file():
         case_data = json.loads(case_path.read_text(encoding="utf-8"))
         if case_data.get("case_id") and result.get("case_id") != case_data["case_id"]:
             errors.append("case_id mismatch.")
-        contract = case_data.get("output_contract")
-        if isinstance(contract, dict):
-            missing = [k for k in contract if k not in result]
+        contract_norm = _normalize_contract_dict(case_data.get("output_contract"))
+        if contract_norm:
+            missing = [k for k in contract_norm if k not in result]
             if missing:
                 errors.append(f"Missing output_contract keys: {missing}")
 
@@ -318,6 +347,14 @@ def main() -> int:
     if args.strict and (rep["invariant_issues"] or rep["glossary_issues"] or incomplete_scaffold):
         rep["ok"] = False
         rep["errors"].append("Strict mode failed due to invariant/glossary violations or an incomplete translation scaffold.")
+    if args.strict and args.case_json.is_file() and args.result.is_file():
+        cd_obj = json.loads(args.case_json.read_text(encoding="utf-8"))
+        res_obj = json.loads(args.result.read_text(encoding="utf-8"))
+        std_r03 = {"case_id", "status", "sources", "glossary", "bilingual_pairs", "uncertainty", "change_records"}
+        empty_custom = [ck for ck in _normalize_contract_dict(cd_obj.get("output_contract")) if ck in res_obj and ck not in std_r03 and res_obj.get(ck) in ("", [], {}, None)]
+        if empty_custom:
+            rep["ok"] = False
+            rep["errors"].append(f"Strict mode: empty custom output_contract fields {empty_custom}")
     print(json.dumps(rep, ensure_ascii=False, indent=2))
     return 0 if rep["ok"] else 1
 

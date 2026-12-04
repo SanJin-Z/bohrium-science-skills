@@ -29,6 +29,16 @@ from _citation_common import (  # noqa: E402
 )
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+STANDARD_CONTRACT_KEYS = {
+    "case_id", "status", "sources", "uncertainty", "change_records",
+    "synced_manuscript", "synced_bibliography", "formatted_bibliography",
+    "bib_snapshot_sha256", "suggested_insertions", "deduplication_merges",
+    "orphan_citations", "uncited_references", "edit_log", "suspected_duplicates",
+}
+
+
+def _norm_ref_display(text: str) -> str:
+    return " ".join(re.sub(r"[*_]", "", text).split())
 
 
 def verify_citations(case_path: Path, result_path: Path, strict: bool = False) -> dict[str, Any]:
@@ -54,6 +64,7 @@ def verify_citations(case_path: Path, result_path: Path, strict: bool = False) -
         }
 
     res = json.loads(result_path.read_text(encoding="utf-8"))
+    cd: dict[str, Any] = {}
     if case_path.is_file():
         cd = json.loads(case_path.read_text(encoding="utf-8"))
         if cd.get("case_id") and res.get("case_id") != cd["case_id"]:
@@ -62,10 +73,18 @@ def verify_citations(case_path: Path, result_path: Path, strict: bool = False) -
             miss = [k for k in cd["output_contract"] if k not in res]
             if miss:
                 errors.append(f"Missing output_contract keys: {miss}")
+            for ck in cd["output_contract"]:
+                if ck in res and ck not in STANDARD_CONTRACT_KEYS and res.get(ck) in ("", [], {}, None):
+                    msg = f"Custom output_contract field '{ck}' is empty; populate it before finalizing."
+                    (errors if strict else warnings).append(msg)
 
     for k in ("case_id", "status", "sources", "uncertainty", "change_records"):
         if k not in res:
             errors.append(f"Missing audit key: {k}")
+
+    if res.get("status") == "in_progress":
+        msg = "Status is 'in_progress'; complete citation insertions/review and run citation_manager.py --mode sync --finalize."
+        (errors if strict else warnings).append(f"Strict mode: {msg}" if strict else msg)
 
     bib_sha = res.get("bib_snapshot_sha256")
     bib_sha_valid: bool | None = None
@@ -98,14 +117,14 @@ def verify_citations(case_path: Path, result_path: Path, strict: bool = False) -
     before_refs, ref_header, ref_block, after_refs = split_manuscript_and_refs(ms)
     combined_prose = f"{before_refs}\n{after_refs}".strip()
 
-    # Check embedded reference section sync when present
+    # Check embedded reference section sync when present (ignoring harmless * / _ Markdown emphasis)
     embedded_refs_synced: bool | None = None
     if ref_header and isinstance(fmt_bib, list):
-        expected_norm = " ".join("\n".join(str(x) for x in fmt_bib).split())
-        actual_norm = " ".join(ref_block.split())
+        expected_norm = _norm_ref_display("\n".join(str(x) for x in fmt_bib))
+        actual_norm = _norm_ref_display(ref_block)
         embedded_refs_synced = expected_norm == actual_norm
         if not embedded_refs_synced:
-            msg = "Embedded reference block in synced_manuscript is out of sync with formatted_bibliography."
+            msg = "Embedded reference block in synced_manuscript is out of sync with formatted_bibliography. Run citation_manager.py --mode sync --finalize."
             (errors if strict else warnings).append(msg)
 
     cited_keys: list[str] = []
@@ -148,17 +167,27 @@ def verify_citations(case_path: Path, result_path: Path, strict: bool = False) -
             seen_tys[(nt, yr)] = k
 
     if residual_dups:
-        msg = f"Residual duplicate bibliography records: {residual_dups[:10]}"
+        msg = f"Residual duplicate bibliography records: {residual_dups[:10]}. Merge or disambiguate keys via citation_manager.py --mode sync --finalize."
         (errors if strict else warnings).append(msg)
 
+    reported_unc_pairs = {
+        (str(u.get("issue", "")), str(u.get("key", "")))
+        for u in (res.get("uncertainty") or [])
+        if isinstance(u, dict)
+    }
     metadata_issues = check_entry_metadata_sanity(bib)
     if metadata_issues:
-        msg = f"Metadata sanity issues: {metadata_issues[:10]}"
-        (errors if strict else warnings).append(msg)
+        unreported_meta = [m for m in metadata_issues if (str(m.get("issue", "")), str(m.get("key", ""))) not in reported_unc_pairs]
+        reported_meta = [m for m in metadata_issues if (str(m.get("issue", "")), str(m.get("key", ""))) in reported_unc_pairs]
+        if reported_meta:
+            warnings.append(f"Reported metadata anomalies in uncertainty: {reported_meta[:10]}")
+        if unreported_meta:
+            msg = f"Unreported metadata anomalies: {unreported_meta[:10]}. Document genuine source metadata anomalies in uncertainty rather than fabricating values."
+            (errors if strict else warnings).append(msg)
 
     metadata_mismatches, claim_audit = audit_claim_citation_alignment(combined_prose, entry_map)
     if metadata_mismatches:
-        msg = f"Prose-vs-citation metadata mismatches: {metadata_mismatches[:10]}"
+        msg = f"Prose-vs-citation metadata mismatches: {metadata_mismatches[:10]}. Verify cited key matches narrative author/year."
         (errors if strict else warnings).append(msg)
 
     topic_mismatch_warnings = [c for c in claim_audit if c.get("support_level") == "potential_topic_mismatch"]
@@ -169,7 +198,7 @@ def verify_citations(case_path: Path, result_path: Path, strict: bool = False) -
     if bib and all(k.isdigit() for k in bib_keys) and (not non_ay_cited or all(k.isdigit() for k in non_ay_cited)):
         expected_nums = {str(i) for i in range(1, len(bib) + 1)}
         if bib_keys != expected_nums:
-            msg = f"Non-contiguous numeric bibliography keys: {sorted(bib_keys)} vs expected 1..{len(bib)}."
+            msg = f"Non-contiguous numeric bibliography keys: {sorted(bib_keys)} vs expected 1..{len(bib)}. Run citation_manager.py --mode sync --renumber --finalize."
             (errors if strict else warnings).append(msg)
 
     suggested = res.get("suggested_insertions", [])

@@ -20,9 +20,9 @@ Do **NOT** trigger this skill when:
 
 - **Inputs:** `/input/case.json`, `task.md`, and source PDF or text/Markdown files under `/input/` (or pass `--input <path>` explicitly).
 - **Dependencies:** Python 3 standard library plus `PyMuPDF` (`fitz`) with `pdftotext` fallback for PDF extraction; optional OCR fallback when a PDF page has no text layer.
-- **Working directory:** `/app/work` (`segments.json`, `glossary_draft.json`, `glossary_locked.json`).
-- **Deliverable:** `/app/output/result.json` preserving `case_id` and all `output_contract` fields, plus honest `status`, `sources`, `uncertainty`, and `change_records`.
-- **Budget guard:** 64 requests / 900s max. Run `segment_and_glossary.py` first to generate segments, term candidates, and an `in_progress` draft `result.json`, then translate segments in batches while enforcing the locked glossary, choose a final `completed`/`partial` status, and always finish with `verify_translation.py --strict`.
+- **Working directory:** `/app/work` (`translation_plan.md`, `segments.json`, `glossary_draft.json`, `glossary_locked.json`). Inspect `translation_plan.md` first instead of dumping full JSON.
+- **Deliverables:** `/app/output/result.json` preserving `case_id` and all `output_contract` fields (supports `dict`, `list`, or `{"fields": [...]}`), plus co-originated `/app/output/bilingual.md`, `/app/output/translated.md`, and `/app/output/glossary.json`.
+- **Budget guard:** Target **6–10 requests** (cap: **64 requests / 900s / 16k output tokens**). Step 1 writes `status: "in_progress"`; translate in batches, export co-originated files with `--mode export`, and finish with `verify_translation.py --strict`.
 
 ## 5-Step Workflow
 
@@ -47,28 +47,35 @@ Translate every `SEG_NNN` sequentially in `/app/output/result.json` (`bilingual_
 - Translated titles, section headings, table headers/captions, figure captions, and conclusions using the identical locked glossary term.
 - If a segment is unreadable or purely graphic/non-textual, set `target_text` to `[UNTRANSLATED: <reason>]` and log the page/segment in `uncertainty` instead of guessing.
 
-### Step 4: Run Automated Translation Auditor (`verify_translation.py`)
+### Step 4: Export Co-Originated Deliverables & Run Automated Auditor
 ```bash
+python3 -B /skills/weekly-skill/scripts/segment_and_glossary.py \
+  --mode export --case-json /input/case.json --glossary /app/work/glossary_locked.json \
+  --work-dir /app/work --output-dir /app/output --result /app/output/result.json
 python3 -B /skills/weekly-skill/scripts/verify_translation.py \
-  --case-json /input/case.json \
-  --segments-json /app/work/segments.json \
-  --glossary /app/work/glossary_locked.json \
-  --result /app/output/result.json \
-  --strict
+  --case-json /input/case.json --segments-json /app/work/segments.json \
+  --glossary /app/work/glossary_locked.json --result /app/output/result.json --strict
 ```
-Fix flagged omissions, dropped invariants, polarity mismatches, glossary drift, blank translations, and non-final scaffold status until `--strict` exits `0`. An honest `[UNTRANSLATED: reason]` requires `status: "partial"`.
 
-### Step 5: `output_contract` & Case Question Completion, Then Finalize Audit Metadata
-Inspect `task.md` and every key declared in `/input/case.json`'s `output_contract`:
-- Ensure every declared `output_contract` key (including any translated summary, domain-specific prose, or bilingual pairs) is genuinely populated with grounded translations and exact page references rather than empty script placeholders, then re-run `verify_translation.py --strict` after your final edit.
-- Never mark `status: "completed"` while any `output_contract` key is empty/placeholder or any `bilingual_pairs` entry still contains `[TRANSLATION_PENDING]`; mark unreadable/graphic segments as `[UNTRANSLATED: <reason>]` with corresponding `uncertainty` entries and set `status: "partial"` when incomplete.
-- Confirm `status`, `sources`, `uncertainty` (e.g., OCR-derived pages, figure-embedded equations, untranslated reference strings), and `change_records` are accurate.
+### Step 5: `output_contract` Completion & Finalize
+Inspect `task.md` and every declared `output_contract` key; populate custom fields (passing `--draft` if needed before `--mode export`), confirm `[UNTRANSLATED: reason]` uses `status: "partial"`, and re-run `verify_translation.py --strict` after final edits.
+
+## Validation
+
+- Re-run `verify_translation.py --strict` and confirm `"ok": true` (`0` errors, `status` = `completed`/`partial`).
+- Verify 100% segment alignment, zero blank `target_text`, preserved numbers/units/formulas/citations/negation polarity, locked glossary compliance, and non-empty custom `output_contract` fields.
+- Verify `/app/output/` contains `result.json`, `bilingual.md`, `translated.md`, and `glossary.json`.
+
+## Failure Modes
+
+| Symptom | Action |
+|---|---|
+| `status: "in_progress"` or empty `output_contract` key | Populate all segments/contract fields and run `--mode export`. |
+| Dropped number, formula (`10^{-5}`, `Bi2Te3`), or `[1]` cite | Restore exact token in `target_text` (keep raw numeric/cite markers unchanged). |
+| Glossary drift across abstract/body/captions | Lock canonical translation in `glossary_locked.json` and align every hit. |
+| Scanned/graphic/unreadable segment | Mark `[UNTRANSLATED: <reason>]`, log page in `uncertainty`, and use `status: "partial"`. |
 
 ## Dependencies, Scope & Limitations
 
-- **Baseline runtime:** Python 3.9+ standard library; optional `PyMuPDF` (`fitz`, preferred for span-level `^{}`/`_{}` and conserved-band multi-column order), `pdftotext`, and `tesseract` OCR fallback.
-- **Limits:** Deterministic script builds aligned segments, locked-glossary slots, and invariant checks; fluent idiom/register translation is executed segment-by-segment by the agent.
-
-## Edge Cases
-
-See [references/edge_cases.md](references/edge_cases.md) and [references/schema_dict.md](references/schema_dict.md). Never fabricate missing text on scanned/corrupted pages; preserve raw citation strings as-is and mark untranslatable graphic text in `uncertainty`.
+- **Runtime:** Python 3.9+ stdlib; optional `PyMuPDF` (`fitz`), `pdftotext`, and `tesseract` OCR fallback. Deterministic scripts handle segmentation, glossary/invariant checks, and export; fluent idiom/register translation relies on Step 3 agent passes.
+- See [references/edge_cases.md](references/edge_cases.md) · [references/schema_dict.md](references/schema_dict.md) · [examples/minimal_example.md](examples/minimal_example.md).

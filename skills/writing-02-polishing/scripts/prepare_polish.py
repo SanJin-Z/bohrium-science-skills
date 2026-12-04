@@ -545,7 +545,57 @@ def _scan_terminology(full_text: str, sentences: list[dict[str, Any]]) -> tuple[
 # Sync Mode & Main Entrypoint
 # ---------------------------------------------------------------------------
 
-def _run_sync(result_path: Path, sentences_path: Path) -> int:
+def _export_polish_deliverables(output_dir: Path, res: dict[str, Any]) -> None:
+    """Write standalone editable manuscript and sentence-level edit_log.md alongside result.json."""
+    polished = str(res.get("polished_text") or "").strip()
+    sources = res.get("sources") if isinstance(res.get("sources"), list) else []
+    is_tex = any(str(s.get("path", "")).lower().endswith(".tex") for s in sources if isinstance(s, dict)) or "\\documentclass" in polished
+    ms_name = "polished_manuscript.tex" if is_tex else "polished_manuscript.md"
+    if polished:
+        (output_dir / ms_name).write_text(polished + "\n", encoding="utf-8")
+    edits = res.get("edits") if isinstance(res.get("edits"), list) else []
+    if edits:
+        lines = [
+            "# Sentence-by-Sentence Edit Log",
+            "",
+            "| sent_id | edit_type | original | revised | reason |",
+            "|---|---|---|---|---|",
+        ]
+        for ed in edits:
+            if not isinstance(ed, dict):
+                continue
+            orig = str(ed.get("original", "")).replace("|", "\\|").replace("\n", " ")
+            rev = str(ed.get("revised", "")).replace("|", "\\|").replace("\n", " ")
+            rsn = str(ed.get("reason", "")).replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {ed.get('sent_id', '')} | {ed.get('edit_type', '')} | {orig} | {rev} | {rsn} |")
+        (output_dir / "edit_log.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_polish_plan_md(work_dir: Path, case_data: dict[str, Any], plan: dict[str, Any], sentences: list[dict[str, Any]]) -> None:
+    contract = case_data.get("output_contract")
+    ckeys = list(contract.keys()) if isinstance(contract, dict) else (contract if isinstance(contract, list) else [])
+    lines = [
+        "# Academic Polishing Plan",
+        f"- **Register:** `{plan.get('target_register')}` (explicit={plan.get('register_specified')}) | **Language:** `{plan.get('language_profile')}` | **Word Limit:** `{plan.get('word_limit')}`",
+        f"- **Sentences:** {len(sentences)} | **Priority Flagged:** {len(plan.get('priority_sentences', []))} | **Terminology Sweep Items:** {len(plan.get('terminology_sweep', []))}",
+        f"- **Declared `output_contract` keys:** `{ckeys}`",
+    ]
+    if plan.get("priority_sentences"):
+        lines.append("- **Priority Sentences:**")
+        sent_map = {s["sent_id"]: s["original"] for s in sentences}
+        for ps in plan["priority_sentences"][:10]:
+            sid = ps.get("sent_id")
+            lines.append(f"  - `{sid}` ({ps.get('diagnostics')}): {str(sent_map.get(sid, ''))[:100]}")
+    (work_dir / "polish_plan.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _run_sync(
+    result_path: Path,
+    sentences_path: Path,
+    case_path: Path | None = None,
+    draft_path: Path | None = None,
+    status_arg: str = "completed",
+) -> int:
     if not result_path.is_file():
         print(json.dumps({"ok": False, "error": f"Missing result.json: {result_path}"}))
         return 1
@@ -556,17 +606,35 @@ def _run_sync(result_path: Path, sentences_path: Path) -> int:
         print(json.dumps({"ok": False, "error": "edits list is empty; cannot sync."}))
         return 1
     res["polished_text"] = assemble_polished_text(edits, sents_meta)
+    if draft_path and draft_path.is_file():
+        draft_obj = json.loads(draft_path.read_text(encoding="utf-8"))
+        if isinstance(draft_obj, dict):
+            for dk, dv in draft_obj.items():
+                if dv not in ("", None):
+                    res[dk] = dv
+    if case_path and case_path.is_file():
+        cd = json.loads(case_path.read_text(encoding="utf-8"))
+        contract = cd.get("output_contract")
+        if isinstance(contract, dict):
+            for alias_k in ("edited_manuscript", "polished_manuscript", "revised_text", "revised_manuscript"):
+                if alias_k in contract and not str(res.get(alias_k) or "").strip() and str(res.get("polished_text") or "").strip():
+                    res[alias_k] = res["polished_text"]
+            for alias_e in ("edit_list", "changes", "modifications"):
+                if alias_e in contract and not res.get(alias_e) and res.get("edits"):
+                    res[alias_e] = res["edits"]
+    res["status"] = status_arg
     records = res.get("change_records")
     if not isinstance(records, list):
         records = []
     records.append({
         "step": "sync_polished_text",
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "summary": f"Reassembled polished_text from {len(edits)} edited sentences.",
+        "summary": f"Reassembled polished_text from {len(edits)} edited sentences (status={status_arg}).",
     })
     res["change_records"] = records
     result_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Synced polished_text ({len(edits)} edits) -> {result_path}")
+    _export_polish_deliverables(result_path.parent, res)
+    print(f"Synced polished_text ({len(edits)} edits, status={status_arg}) -> {result_path}")
     return 0
 
 
@@ -648,11 +716,14 @@ def main() -> int:
     parser.add_argument("--work-dir", type=Path, default=Path("/app/work"))
     parser.add_argument("--output-dir", type=Path, default=Path("/app/output"))
     parser.add_argument("--result", type=Path, default=None)
+    parser.add_argument("--draft", type=Path, default=None, help="Optional JSON populating custom output_contract fields.")
+    parser.add_argument("--status", choices=("completed", "partial"), default="completed")
+    parser.add_argument("--finalize", action="store_true", help="Mark prepare step completed instead of in_progress.")
     args = parser.parse_args()
 
     if args.mode == "sync":
         res_path = args.result or (args.output_dir / "result.json")
-        return _run_sync(res_path, args.work_dir / "sentences.json")
+        return _run_sync(res_path, args.work_dir / "sentences.json", case_path=args.case_json, draft_path=args.draft, status_arg=args.status)
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -752,6 +823,7 @@ def main() -> int:
         sentences,
     )
     (args.work_dir / "polish_plan.json").write_text(json.dumps(polish_plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_polish_plan_md(args.work_dir, case_data, polish_plan, sentences)
 
     result: dict[str, Any] = {}
     contract = case_data.get("output_contract")
@@ -760,7 +832,7 @@ def main() -> int:
             result[k] = {} if isinstance(v, dict) else ([] if isinstance(v, list) else "")
 
     result["case_id"] = case_data.get("case_id", result.get("case_id", ""))
-    result["status"] = "completed"
+    result["status"] = "completed" if args.finalize else "in_progress"
     result["target_register"] = target_register
     result["language_profile"] = lang_profile
     result["sources"] = [{"path": s, "sentences": len(sentences)} for s in sources]
@@ -813,6 +885,7 @@ def main() -> int:
         }
     ]
     (args.output_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    _export_polish_deliverables(args.output_dir, result)
     print(f"Prepared {len(sentences)} sentences -> {args.output_dir / 'result.json'}")
     return 0
 

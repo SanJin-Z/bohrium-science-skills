@@ -14,15 +14,14 @@ Use this skill whenever polishing academic prose (plain text, Markdown, LaTeX, o
 ## When NOT to Use
 
 Do **NOT** trigger this skill when:
-- The user is asking a pure content/comprehension question about a manuscript without requesting language editing or polishing.
-- The task asks for bilingual translation from one language to another (`reading-03`), bibliography merging/formatting (`writing-04`), drafting new Introduction/Methods sections from notes/logs (`writing-08`, `writing-09`), or compiling `.tex` projects (`writing-13`).
+- The user asks a pure content/comprehension question without requesting language editing or polishing (never rewrite unprompted); if asked only for writing critique/suggestions, give itemized feedback without whole-text rewriting.
+- The task asks for bilingual translation (`reading-03`), bibliography merging/formatting (`writing-04`), drafting new Introduction/Methods sections (`writing-08`, `writing-09`), or compiling `.tex` projects (`writing-13`).
 
 ## Runtime Contract & Budget Discipline
 
-- **Inputs:** `/input/case.json`, `task.md`, and manuscript file(s) (`.md`, `.txt`, `.tex`, `.docx`, or inline `case.json` fields) under `/input/`.
-- **Working directory:** `/app/work` (`sentences.json` with paragraph/section structure, invariants, and style diagnostics; `polish_plan.json` with dynamically injected register rules and sentence-level glossary sweep).
-- **Deliverable:** `/app/output/result.json` (preserving `case_id` and all `output_contract` keys, plus `target_register`, `language_profile`, `polished_text`, `edits`, `glossary`, `status`, `sources`, `uncertainty`, `change_records`).
-- **Trigger & Anti-Hallucination Discipline:** Never invent numbers, citations, or experimental claims; never tamper with `edits[].original`; never modify protected display-math/table blocks without explicit instruction.
+- **Inputs:** Read `/input/case.json` (`output_contract`, `target_register`, `glossary`), `task.md`, and manuscript file(s) under `/input/`.
+- **Work & Deliverables:** Inspect `/app/work/polish_plan.md` first (priority sentences + terminology sweep + contract keys) rather than reading raw JSON; deliverables under `/app/output/`: `result.json` (preserving `case_id` and all `output_contract` keys), `polished_manuscript.md` (or `.tex`), and `edit_log.md`.
+- **Budget & Anti-Early-Stop:** Target **4–8 requests** (cap: **64 requests / 900s / 16k output tokens**). Step 1 emits `status: "in_progress"` so early stops fail `--strict`; never fabricate numbers/claims or tamper with `edits[].original`.
 
 ## 5-Step Workflow
 
@@ -65,15 +64,24 @@ python3 /skills/weekly-skill/scripts/verify_polish.py \
 Detects tampered `original` text, dropped/altered/hallucinated numbers, altered scientific units (`mg/mL` vs `g/L`, `K` vs `°C`), dropped/corrupted LaTeX formulas, dropped/hallucinated citations, altered figure/table/equation refs, altered p-values, EN/ZH negation polarity flips, hedging escalation (`may` -> `proves`/`demonstrates`), correlation-to-causation shifts, quantifier escalation (`most` -> `all`), dropped conditional clauses, glossary internal conflicts, sentence-level locked glossary violations (`sent_ids`), register violations (contractions/hype/exclamation marks/abstract `word_limit`), low-similarity full-sentence rewrites (`difflib` metrics & `inline_diff`), and (`--strict`) undefined non-universal acronyms, while safely permitting valid academic edits (`doesn't` -> `does not`, `1000` -> `1,000`, `20 %` -> `20%`, `p < .05` -> `p < 0.05`, `[1,2]` -> `[1, 2]`, `Fig. 1` -> `Figure 1`, `3` <-> `three`).
 
 ### Step 5: `output_contract` Completion & Final Audit
-Inspect `task.md` and every key in `/input/case.json`'s `output_contract`; ensure all declared fields are populated with grounded outputs (no stub placeholders), confirm `status`, `sources`, `uncertainty`, and `change_records`, and re-run `verify_polish.py --strict` after any final edit.
+Inspect `task.md` and every key in `/input/case.json`'s `output_contract`; confirm all fields are populated (using `--draft` or direct edit before `--mode sync`), and re-run `verify_polish.py --strict` after any final edit.
+
+## Validation
+
+- Re-run `verify_polish.py --strict` and confirm `"ok": true` (`status` = `completed`/`partial`, not `in_progress`).
+- Verify zero semantic violations (numbers, SI units, p-values, citations, formulas, negation polarity, hedging/quantifier escalation, correlation-vs-causation), zero locked glossary drift, and non-empty `output_contract` fields.
+- Verify `/app/output/` contains `result.json`, `polished_manuscript.md` (or `.tex`), and `edit_log.md`.
+
+## Failure Modes
+
+| Symptom | Action |
+|---|---|
+| `status: "in_progress"` or empty `output_contract` key | Complete `edits[]`, fill custom keys, and run `prepare_polish.py --mode sync`. |
+| Semantic/hedging/p-value/unit violation | Restore exact source value or hedging strength in `edits[].revised` and re-sync. |
+| Glossary conflict or undefined acronym | Lock canonical form in `glossary`, unify across `edits[]`, or expand `Full (ACR)` on first use. |
+| `polished_text` out of sync with `edits[]` | Re-run `prepare_polish.py --mode sync` instead of manually editing `polished_text`. |
 
 ## Dependencies, Scope & Limitations
 
-- **Baseline runtime:** Python 3.9+ standard library only (zero mandatory external packages; `.docx` parsed via stdlib `zipfile` + `xml.etree.ElementTree`).
-- **Limits:** `prepare_polish.py` and `verify_polish.py` handle structural segmentation, terminology/invariant scanning, paragraph reassembly, and semantic verification; nuanced syntactic/register prose rewriting relies on Step 3 agent editing.
-
-## References
-- [references/style_guides.md](references/style_guides.md)
-- [references/schema_dict.md](references/schema_dict.md)
-- [references/edge_cases.md](references/edge_cases.md)
-- [examples/minimal_example.md](examples/minimal_example.md)
+- **Baseline runtime:** Python 3.9+ stdlib only (`.docx` via `zipfile` + `xml.etree.ElementTree`); scripts handle indexing, glossary/invariant scanning, reassembly, and semantic verification while Step 3 agent editing performs fluent syntactic polishing.
+- [references/style_guides.md](references/style_guides.md) · [references/schema_dict.md](references/schema_dict.md) · [references/edge_cases.md](references/edge_cases.md) · [examples/minimal_example.md](examples/minimal_example.md)

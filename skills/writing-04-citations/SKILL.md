@@ -1,75 +1,71 @@
 ---
 name: writing-04-citations
-description: Reference and citation management including BibTeX/RIS/EndNote/CNKI/CSL-JSON parsing, GB/T 7714-2015/APA 7th/IEEE/BibTeX/RIS/CSL-JSON formatting, superscript/bracket/LaTeX/author-year syncing with Appendix preservation, JabRef-style explainable deduplication, claim-citation alignment audit, and bi-directional verification.
+description: Reference and citation management across BibTeX/RIS/EndNote/CNKI/CSL-JSON, GB/T 7714-2015/APA 7th/IEEE formatting, superscript/bracket/LaTeX/author-year syncing, explainable deduplication, and bi-directional verification.
 ---
 
 # Writing 04: Reference & Citation Management
 
-Synchronize in-text citations (numeric brackets `[1-3]`, superscripts `^{1,2}` / `<sup>1,2</sup>` / `\textsuperscript{[1,2]}`, LaTeX `\cite*`/`\textcite`/`\parencite`, and English/Chinese author-year with `2020a`/`2020b` disambiguation) with bibliography lists across BibTeX (`@string` macros), RIS, EndNote (`.enw`), CNKI exports, CSL-JSON, and numbered references—delivering explainable deduplication, contiguous cascading renumbering, standard-compliant formatting, claim-level alignment auditing, and zero broken cross-references.
+Synchronize in-text citations (brackets `[1-3]`, superscripts `^{1,2}` / `<sup>1,2</sup>`, LaTeX `\cite*`, and EN/ZH author-year with `2020a`/`2020b` disambiguation) with bibliography lists across BibTeX (`@string` macros), RIS, EndNote (`.enw`), CNKI, CSL-JSON, and numbered lists.
 
 ## When to Use
-
-Use this skill whenever inserting claim-grounded citations, deduplicating `.bib`/`.ris`/`.enw`/CNKI/CSL-JSON bibliographies, renumbering numeric or superscript citations, converting between GB/T 7714—2015, APA 7th, IEEE, BibTeX, RIS, and CSL-JSON formats, or auditing prose-to-citation consistency.
+Use for citation insertion, `.bib`/`.ris`/`.enw`/CNKI/CSL-JSON deduplication, cascading numeric/superscript renumbering, style conversion (`gbt7714`, `apa`, `ieee`, `bibtex`, `ris`, `csljson`), or alignment auditing.
 
 ## When NOT to Use
-
-Do **NOT** trigger this skill when:
-- The task only needs PDF structural extraction (`reading-01`), academic prose polishing without bibliography management (`writing-02`), or LaTeX multi-file compilation debugging (`writing-13`).
+Do **NOT** use for PDF parsing (`reading-01`), prose-only polishing (`writing-02`), or LaTeX compilation debugging (`writing-13`).
 
 ## Runtime Contract & Budget Discipline
 
-- **Inputs:** `/input/case.json`, `task.md`, manuscript (`.md`, `.txt`, `.tex`, `.docx`), and bibliography files (`.bib`, `.ris`, `.enw`, `.json` CSL-JSON, CNKI `.txt`, or embedded numbered list; `--bib` may be repeated).
-- **Working directory:** `/app/work` (`citation_audit.json`).
-- **Deliverable:** `/app/output/result.json` (`synced_manuscript`, `synced_bibliography`, `formatted_bibliography`, `bib_snapshot_sha256`, `suggested_insertions`, `deduplication_merges`, `suspected_duplicates`, `orphan_citations`, `uncited_references`, `edit_log`, `case_id`, `output_contract`, `status`, `sources`, `uncertainty`, `change_records`).
+- **Inputs:** Read `/input/case.json` (`output_contract`, target citation style), `task.md`, manuscript (`.md`/`.txt`/`.tex`/`.docx`), and bibliography files (`--bib` repeatable).
+- **Work & Deliverables:** `/app/work/citation_plan.md` + `citation_audit.json` (inspect `citation_plan.md` first instead of dumping full JSON); deliverables under `/app/output/`: `result.json` (preserving `case_id` and all `output_contract` fields), `revised_manuscript.md` (or `.tex`), `references.bib`, `references.ris`, and `formatted_references.md`.
+- **Budget & Anti-Early-Stop:** Target 4–8 requests (cap: **64 requests / 900s / 16k output tokens**). Step 1 emits `status: "in_progress"` so early stops fail `--strict`.
 
 ## 5-Step Workflow
 
-### Step 1: Parse In-Text Citations, Bibliography Entries & Deduplicate
+### Step 1: Parse, Deduplicate & Draft Scaffold (`status: "in_progress"`)
 ```bash
-python3 /skills/weekly-skill/scripts/citation_manager.py \
-  --case-json /input/case.json \
-  --work-dir /app/work \
-  --output-dir /app/output
+python3 -B /skills/weekly-skill/scripts/citation_manager.py \
+  --case-json /input/case.json --work-dir /app/work --output-dir /app/output
 ```
-- Pass `--renumber` to deterministically renumber numeric/superscript citations across both body and `## Appendix` sections in order of first appearance (compressing 3+ ranges to `[1-3]` / `^{1-3}`) and rebuild any embedded `## References` / `参考文献` block while preserving trailing sections.
-- Pass `--bib <path>` (repeatable) to combine multiple `.bib`/`.ris`/`.enw`/CNKI/CSL-JSON inputs, or `--style gbt7714|apa|ieee|bibtex|ris|csljson|preserve` to format entries.
+Add `--renumber` to renumber numeric/superscript citations across body + `## Appendix` (compressing 3+ ranges and updating any embedded `## References` block), or `--style gbt7714|apa|ieee|bibtex|ris|csljson|preserve`.
 
-### Step 2: Review Deduplication, Suspected Duplicates, Alignment & Uncited Claims
-Inspect `deduplication_merges`, `suspected_duplicates`, `suggested_insertions`, `bib_snapshot_sha256`, `/app/work/citation_audit.json`, and `uncertainty`:
-- Merges follow JabRef-inspired 3-tier rules (Tier 1 DOI/ISBN/PMID/arXiv; Tier 2 exact normalized title; Tier 3 weighted fuzzy title `>= 0.85` + same author + compatible type), preferring formal publications over preprints, logging `field_conflicts`, and queueing borderline/bilingual candidates in `suspected_duplicates` without unsafe auto-merging.
-- Missing `doi`/`year`/`venue`, `malformed_doi`, `implausible_year`, `malformed_bibtex_unbalanced_braces`, `malformed_csl_json`, `unsupported_bib_format`, `citation_metadata_mismatch`, and `potential_topic_mismatch` are flagged rather than fabricated.
-- Empirical or prior-work claims in body text (excluding headings and Figure/Table captions) lacking citations are surfaced in `suggested_insertions` with `suggested_position` and `matched_tokens`.
+### Step 2: Inspect `/app/work/citation_plan.md` & Resolve Findings
+- Review `/app/work/citation_plan.md` (and `citation_audit.json` when detailed fields are needed): `deduplication_merges`, `suspected_duplicates`, `suggested_insertions`, `alignment_mismatches`, and `uncertainty`.
+- Never invent missing DOIs, years, or venues; record genuine source anomalies in `uncertainty`.
 
-### Step 3: Resolve Orphan Citations, Disambiguate & Sync Post-Edits
-Resolve any unmatched citations or ambiguous bare author-year references (`2020a`/`2020b` supported), update `result.json` if needed, and re-run sync deterministically:
+### Step 3: Apply Edits, Populate `output_contract`, & Finalize Sync
+Edit `/app/output/revised_manuscript.md` (or `.tex`) / `result.json`, populate every custom `output_contract` field (or pass `--draft /app/work/contract_answers.json`), and finalize sync:
 ```bash
-python3 /skills/weekly-skill/scripts/citation_manager.py \
-  --mode sync \
-  --case-json /input/case.json \
-  --work-dir /app/work \
-  --output-dir /app/output \
-  --result /app/output/result.json
+python3 -B /skills/weekly-skill/scripts/citation_manager.py \
+  --mode sync --case-json /input/case.json --manuscript /app/output/revised_manuscript.md \
+  --work-dir /app/work --output-dir /app/output --result /app/output/result.json
 ```
+(`--mode sync` promotes `status` to `completed`/`partial` and refreshes `result.json`, `references.bib`, `references.ris`, and `formatted_references.md`.)
 
-### Step 4: Run Bi-Directional, Embedded-List & Alignment Verifier (`verify_citations.py`)
+### Step 4: Verify Bi-Directional Sync & Strict Integrity
 ```bash
-python3 /skills/weekly-skill/scripts/verify_citations.py \
-  --case-json /input/case.json \
-  --result /app/output/result.json \
-  --strict
+python3 -B /skills/weekly-skill/scripts/verify_citations.py \
+  --case-json /input/case.json --result /app/output/result.json --strict
 ```
-Confirms 0 orphan citations across body + appendix (excluding the embedded reference block), zero duplicate bibliography keys, `bib_snapshot_sha256` validity, `formatted_bibliography` length sync, and (with `--strict`) embedded reference-block sync, zero residual duplicates, valid DOI/year syntax, zero EN/ZH prose-vs-cite mismatches, and contiguous numeric keys.
 
-### Step 5: `output_contract` Completion & Finalize Audit Metadata
-Inspect `task.md` and every key in `/input/case.json`'s `output_contract`; ensure all declared keys are genuinely populated, confirm `status`, `sources`, `uncertainty`, and `change_records`, and re-run `verify_citations.py` after any final edit.
+### Step 5: Finalize Deliverables
+Re-run `verify_citations.py --strict` after any final edit before returning `/app/output/`.
+
+## Validation
+
+- Re-run `verify_citations.py --strict` and confirm `"ok": true` (`0` errors).
+- Check zero orphan citations (body + appendix), zero residual DOI/title+year duplicates, contiguous numbering when numeric, and exact embedded-vs-formatted reference sync.
+- Verify every `output_contract` key at root is non-empty, `bib_snapshot_sha256` is intact, and standalone editable deliverables exist in `/app/output/`.
+
+## Failure Modes
+
+| Symptom | Action |
+|---|---|
+| `status: "in_progress"` or empty `output_contract` key | Populate answers/edits and run `citation_manager.py --mode sync`. |
+| Unresolved or mismatched author-year/numeric cite | Match against `citation_audit.json` / `references.bib` and fix or log in `uncertainty`. |
+| Missing metadata (DOI/year/venue) in source `.bib`/`.ris` | Never fabricate; record `incomplete_bib_metadata` in `uncertainty`. |
+| Embedded `## References` out of sync with bibliography | Re-run `--mode sync` after manual manuscript edits. |
 
 ## Dependencies, Scope & Limitations
 
-- **Baseline runtime:** Python 3.9+ standard library only (`.docx` parsed via stdlib `zipfile` + `xml.etree.ElementTree`).
-- **Limits:** Never fabricates missing DOIs, years, or venues; reports incomplete metadata, suspected duplicates, topical mismatches, and uncited empirical claims explicitly for author confirmation.
-
-## References
-- [references/format_mapping.md](references/format_mapping.md)
-- [references/schema_dict.md](references/schema_dict.md)
-- [references/edge_cases.md](references/edge_cases.md)
-- [examples/minimal_example.md](examples/minimal_example.md)
+- **Baseline runtime:** Python 3.9+ standard library only (`.docx` via `zipfile` + `xml.etree.ElementTree`). Offline container cannot verify DOI existence against external registries; topical mismatches and incomplete source fields stay in `uncertainty`.
+- [references/format_mapping.md](references/format_mapping.md) · [references/schema_dict.md](references/schema_dict.md) · [references/edge_cases.md](references/edge_cases.md) · [examples/minimal_example.md](examples/minimal_example.md)

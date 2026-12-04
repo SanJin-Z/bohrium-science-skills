@@ -126,6 +126,17 @@ def verify_polish(case_path: Path, sentences_path: Path, result_path: Path) -> d
         if k not in res:
             errors.append(f"Missing audit key: {k}")
 
+    if res.get("status") == "in_progress":
+        warnings.append("Status is still 'in_progress'; polish edits and run prepare_polish.py --mode sync before finalizing.")
+    elif res.get("status") not in ("completed", "partial", "failed"):
+        errors.append(f"Invalid status value: {res.get('status')!r}")
+
+    std_polish_keys = {"case_id", "status", "target_register", "language_profile", "sources", "glossary", "edits", "polished_text", "uncertainty", "change_records"}
+    if isinstance(cd.get("output_contract"), dict):
+        for ck in cd["output_contract"]:
+            if ck in res and ck not in std_polish_keys and res.get(ck) in ("", [], {}, None):
+                warnings.append(f"Custom output_contract field '{ck}' is still empty.")
+
     polished = str(res.get("polished_text", ""))
     if not polished.strip():
         errors.append("polished_text is empty.")
@@ -457,6 +468,18 @@ def main() -> int:
     args = parser.parse_args()
 
     rep = verify_polish(args.case_json, args.sentences_json, args.result)
+    if args.strict:
+        res_obj = json.loads(args.result.read_text(encoding="utf-8")) if args.result.is_file() else {}
+        if res_obj.get("status") == "in_progress":
+            rep["ok"] = False
+            rep["errors"].append("Strict mode: status is still 'in_progress'; finish edits and run prepare_polish.py --mode sync.")
+        cd_obj = json.loads(args.case_json.read_text(encoding="utf-8")) if args.case_json.is_file() else {}
+        if isinstance(cd_obj.get("output_contract"), dict):
+            std_k = {"case_id", "status", "target_register", "language_profile", "sources", "glossary", "edits", "polished_text", "uncertainty", "change_records"}
+            empty_custom = [ck for ck in cd_obj["output_contract"] if ck in res_obj and ck not in std_k and res_obj.get(ck) in ("", [], {}, None)]
+            if empty_custom:
+                rep["ok"] = False
+                rep["errors"].append(f"Strict mode: empty custom output_contract fields {empty_custom}")
     if args.strict and rep["undefined_acronyms"]:
         rep["ok"] = False
         rep["errors"].append(f"Strict mode: undefined acronyms {rep['undefined_acronyms']}")

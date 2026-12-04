@@ -107,6 +107,8 @@ def deduplicate_entries(
     by_arxiv: dict[str, dict[str, Any]] = {}
     by_ty: dict[tuple[str, str], dict[str, Any]] = {}
     by_title: dict[str, list[dict[str, Any]]] = {}
+    kept_by_surname: dict[str, list[dict[str, Any]]] = {}
+    kept_by_yr_pg: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     for ent in ordered_entries:
         orig_key = str(ent.get("key") or "unknown")
@@ -149,13 +151,11 @@ def deduplicate_entries(
                     target, basis, matched_fields = cand, "normalized_title_and_first_author", ["title", "author"]
                     break
 
-        # Tier 3: JabRef-style weighted fuzzy title + same author + compatible type
-        if target is None and nt and sur:
+        # Tier 3: Indexed JabRef-style weighted fuzzy title + same author + compatible type
+        if target is None and nt and sur and sur in kept_by_surname:
             best_cand = None
             best_sim = 0.0
-            for cand in kept:
-                if first_author_surname(cand) != sur:
-                    continue
+            for cand in kept_by_surname[sur]:
                 if not types_compatible(ent.get("entry_type", ""), cand.get("entry_type", "")):
                     continue
                 cand_yr = str(cand.get("year", "")).strip()
@@ -205,13 +205,12 @@ def deduplicate_entries(
                 if not t_rf.get(rf_k) and e_rf.get(rf_k):
                     t_rf[rf_k] = e_rf[rf_k]
         else:
-            # Check bilingual suspected duplicate (same year + same non-empty pages + one CJK, one EN)
+            # Indexed bilingual suspected duplicate check (same year + same non-empty pages + one CJK, one EN)
             ent_pg = clean_pages(str((ent.get("raw_fields") or {}).get("pages", "")))
             ent_cjk = bool(CJK_RE.search(ent.get("title", "")))
-            if yr and ent_pg:
-                for cand in kept:
-                    c_pg = clean_pages(str((cand.get("raw_fields") or {}).get("pages", "")))
-                    if str(cand.get("year", "")).strip() == yr and c_pg == ent_pg and bool(CJK_RE.search(cand.get("title", ""))) != ent_cjk:
+            if yr and ent_pg and (yr, ent_pg) in kept_by_yr_pg:
+                for cand in kept_by_yr_pg[(yr, ent_pg)]:
+                    if bool(CJK_RE.search(cand.get("title", ""))) != ent_cjk:
                         suspected_dups.append({
                             "key_a": cand["key"],
                             "key_b": orig_key,
@@ -250,6 +249,10 @@ def deduplicate_entries(
                 by_ty[(nt, yr)] = ent
             if nt:
                 by_title.setdefault(nt, []).append(ent)
+            if sur:
+                kept_by_surname.setdefault(sur, []).append(ent)
+            if yr and ent_pg:
+                kept_by_yr_pg.setdefault((yr, ent_pg), []).append(ent)
 
     return kept, merges, key_remap, key_collisions, suspected_dups
 
@@ -314,6 +317,62 @@ def _render_bibliography(deduped: list[dict[str, Any]], style: str) -> list[str]
     return [format_gbt7714(e, i) for i, e in enumerate(deduped, start=1)]
 
 
+def _write_citation_plan_md(
+    work_dir: Path,
+    case_data: dict[str, Any],
+    style: str,
+    raw_count: int,
+    deduped_count: int,
+    merges: list[dict[str, Any]],
+    suspected_dups: list[dict[str, Any]],
+    orphans: list[str],
+    uncited: list[str],
+    suggested: list[dict[str, Any]],
+    metadata_issues: list[dict[str, Any]],
+    alignment_mismatches: list[dict[str, Any]],
+) -> None:
+    contract = case_data.get("output_contract")
+    contract_keys = list(contract.keys()) if isinstance(contract, dict) else (contract if isinstance(contract, list) else [])
+    lines = [
+        "# Citation Audit & Action Plan",
+        f"- **Style:** `{style}` | **Raw refs:** {raw_count} | **Deduped refs:** {deduped_count} | **Merges:** {len(merges)}",
+        f"- **Declared `output_contract` keys:** `{contract_keys}`",
+        f"- **Orphan cites ({len(orphans)}):** {orphans[:10]}",
+        f"- **Uncited refs ({len(uncited)}):** {uncited[:10]}",
+        f"- **Suspected duplicates ({len(suspected_dups)}):** {len(suspected_dups)} | **Metadata issues:** {len(metadata_issues)} | **Alignment mismatches:** {len(alignment_mismatches)}",
+    ]
+    if suggested:
+        lines.append("- **Top Suggested Citation Insertions:**")
+        for s in suggested[:6]:
+            lines.append(f"  - `{s.get('candidate_keys')}` -> {s.get('sentence', '')[:110]}")
+    if metadata_issues or alignment_mismatches:
+        lines.append("- **Top Issues to Resolve or Log in `uncertainty`:**")
+        for mi in (alignment_mismatches + metadata_issues)[:6]:
+            lines.append(f"  - `{mi.get('issue')}` ({mi.get('key', '?')}): {str(mi.get('detail', ''))[:100]}")
+    (work_dir / "citation_plan.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _export_editable_deliverables(
+    output_dir: Path,
+    synced_ms: str,
+    deduped: list[dict[str, Any]],
+    formatted_bib: list[str],
+    sources: list[str],
+    style: str,
+) -> None:
+    """Write standalone editable manuscript and synchronized bibliography files alongside result.json."""
+    is_tex = any(str(s).lower().endswith(".tex") for s in sources) or "\\cite" in synced_ms or "\\documentclass" in synced_ms
+    ms_name = "revised_manuscript.tex" if is_tex else "revised_manuscript.md"
+    if synced_ms.strip():
+        (output_dir / ms_name).write_text(synced_ms if synced_ms.endswith("\n") else synced_ms + "\n", encoding="utf-8")
+    if deduped:
+        (output_dir / "references.bib").write_text("\n\n".join(format_bibtex(e) for e in deduped if isinstance(e, dict)) + "\n", encoding="utf-8")
+        (output_dir / "references.ris").write_text("\n\n".join(format_ris(e) for e in deduped if isinstance(e, dict)) + "\n", encoding="utf-8")
+    if formatted_bib:
+        header = f"# Synchronized References ({style})\n\n"
+        (output_dir / "formatted_references.md").write_text(header + "\n".join(formatted_bib) + "\n", encoding="utf-8")
+
+
 def _run_pipeline(
     case_data: dict[str, Any],
     ms_text: str,
@@ -327,6 +386,7 @@ def _run_pipeline(
     prior_sha256: str | None = None,
     prior_records: list[dict[str, Any]] | None = None,
     step_name: str = "citation_manager",
+    finalize: bool = False,
 ) -> dict[str, Any]:
     before_refs, ref_header, ref_block, after_refs = split_manuscript_and_refs(ms_text)
     if not entries:
@@ -500,6 +560,10 @@ def _run_pipeline(
         "suggested_insertions": suggested_insertions[:15],
     }
     (work_dir / "citation_audit.json").write_text(json.dumps(audit_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_citation_plan_md(
+        work_dir, case_data, style, len(entries), len(deduped), merges, suspected_dups,
+        orphan_citations, uncited_refs, suggested_insertions, metadata_issues, alignment_mismatches,
+    )
 
     result: dict[str, Any] = {}
     contract = case_data.get("output_contract")
@@ -508,7 +572,10 @@ def _run_pipeline(
             result[k] = {} if isinstance(v, dict) else ([] if isinstance(v, list) else "")
 
     result["case_id"] = case_data.get("case_id", result.get("case_id", ""))
-    result["status"] = "partial" if orphan_citations else "completed"
+    if not finalize:
+        result["status"] = "in_progress"
+    else:
+        result["status"] = "partial" if orphan_citations else "completed"
     result["sources"] = [{"path": s} for s in sources] if sources else [{"path": "case.json"}]
     result["synced_manuscript"] = synced_ms
     result["synced_bibliography"] = deduped
@@ -516,7 +583,8 @@ def _run_pipeline(
     result["bib_snapshot_sha256"] = bib_snapshot_sha256
     result["suggested_insertions"] = suggested_insertions[:15]
     result["deduplication_merges"] = merges
-    result["suspected_duplicates"] = suspected_dups
+    if isinstance(contract, dict) and "suspected_duplicates" in contract:
+        result["suspected_duplicates"] = suspected_dups
     result["orphan_citations"] = orphan_citations
     result["uncited_references"] = uncited_refs
     result["edit_log"] = {"renumbered": num_remap, "merges": merges, "disambiguated": disambig_map}
@@ -531,6 +599,66 @@ def _run_pipeline(
     return result
 
 
+def _detect_style(cli_style: str | None, case_data: dict[str, Any], base_dir: Path) -> str:
+    raw = cli_style or case_data.get("style") or case_data.get("target_style") or case_data.get("citation_style") or case_data.get("format")
+    if isinstance(raw, str) and raw.strip():
+        cand = raw.strip().lower().replace("-", "").replace("_", "")
+        alias = {"gbt77142015": "gbt7714", "csl": "csljson", "bib": "bibtex"}
+        cand = alias.get(cand, cand)
+        if cand in ("preserve", "gbt7714", "apa", "ieee", "bibtex", "ris", "csljson"):
+            return cand
+
+    task_md = base_dir / "task.md"
+    if task_md.is_file():
+        t_txt, _ = read_text_robust(task_md)
+        low = t_txt.lower()
+        if "gb/t" in low or "gbt7714" in low or "7714" in low:
+            return "gbt7714"
+        if re.search(r"\bapa\b", low):
+            return "apa"
+        if re.search(r"\bieee\b", low):
+            return "ieee"
+        if "csl-json" in low or "csljson" in low:
+            return "csljson"
+        if "bibtex" in low:
+            return "bibtex"
+        if re.search(r"\bris\b", low):
+            return "ris"
+    return "gbt7714"
+
+
+def _parse_inline_references_field(raw_refs: Any) -> tuple[list[dict[str, Any]], str]:
+    if isinstance(raw_refs, str) and raw_refs.strip():
+        ents, _ = _parse_bibliography_blob(raw_refs)
+        if not ents:
+            ents = parse_numbered_refs(raw_refs)
+        return ents, raw_refs
+    if isinstance(raw_refs, list) and raw_refs:
+        if all(isinstance(x, dict) for x in raw_refs):
+            ents: list[dict[str, Any]] = []
+            for idx, item in enumerate(raw_refs, start=1):
+                ents.append({
+                    "key": str(item.get("key") or item.get("id") or f"ref_{idx}"),
+                    "entry_type": str(item.get("entry_type") or item.get("type") or "article").lower(),
+                    "author": str(item.get("author", "")),
+                    "corporate_authors": list(item.get("corporate_authors") or []),
+                    "title": str(item.get("title", "")),
+                    "year": str(item.get("year", "")),
+                    "venue": str(item.get("venue") or item.get("journal") or item.get("booktitle") or ""),
+                    "doi": clean_doi(str(item.get("doi", ""))),
+                    "url": str(item.get("url", "")),
+                    "raw_fields": dict(item.get("raw_fields") or {}),
+                })
+            return ents, json.dumps(raw_refs, ensure_ascii=False)
+        if all(isinstance(x, str) for x in raw_refs):
+            joined = "\n".join(raw_refs)
+            ents, _ = _parse_bibliography_blob(joined)
+            if not ents:
+                ents = parse_numbered_refs(joined)
+            return ents, joined
+    return [], ""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Manage citations, deduplication, renumbering, and verification.")
     parser.add_argument("--mode", choices=("manage", "sync"), default="manage")
@@ -538,10 +666,12 @@ def main() -> int:
     parser.add_argument("--manuscript", type=Path, default=None)
     parser.add_argument("--bib", type=Path, action="append", default=None)
     parser.add_argument("--renumber", action="store_true")
+    parser.add_argument("--finalize", action="store_true", help="Mark status completed/partial instead of in_progress.")
     parser.add_argument("--style", choices=("preserve", "gbt7714", "apa", "ieee", "bibtex", "ris", "csljson"), default=None)
     parser.add_argument("--work-dir", type=Path, default=Path("/app/work"))
     parser.add_argument("--output-dir", type=Path, default=Path("/app/output"))
     parser.add_argument("--result", type=Path, default=None)
+    parser.add_argument("--draft", type=Path, default=None, help="Optional JSON mapping custom output_contract fields.")
     args = parser.parse_args()
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -551,9 +681,8 @@ def main() -> int:
     if args.case_json.is_file():
         case_data = json.loads(args.case_json.read_text(encoding="utf-8"))
 
-    style = args.style or str(case_data.get("style") or "gbt7714").lower()
-    if style not in ("preserve", "gbt7714", "apa", "ieee", "bibtex", "ris", "csljson"):
-        style = "gbt7714"
+    base_dir = args.case_json.parent if args.case_json else Path(".")
+    style = _detect_style(args.style, case_data, base_dir)
     do_renumber = args.renumber or bool(case_data.get("renumber"))
 
     if args.mode == "sync":
@@ -562,27 +691,50 @@ def main() -> int:
             print(json.dumps({"ok": False, "error": f"Missing result.json: {res_path}"}))
             return 1
         prev = json.loads(res_path.read_text(encoding="utf-8"))
-        ms_text = str(prev.get("synced_manuscript", ""))
+        if args.manuscript and args.manuscript.is_file():
+            ms_text, _ = read_text_robust(args.manuscript)
+        else:
+            ms_text = str(prev.get("synced_manuscript", ""))
         entries = prev.get("synced_bibliography", [])
         src_paths = [str(s.get("path", "")) for s in prev.get("sources", []) if isinstance(s, dict) and s.get("path")]
         result = _run_pipeline(
             case_data, ms_text, entries, ms_text, style, do_renumber, src_paths,
             [], args.work_dir, prior_sha256=prev.get("bib_snapshot_sha256"),
             prior_records=prev.get("change_records"), step_name="sync_citations",
+            finalize=True,
         )
+        # Preserve any user-populated custom output_contract keys from prev or --draft
+        if args.draft and args.draft.is_file():
+            draft_obj = json.loads(args.draft.read_text(encoding="utf-8"))
+            if isinstance(draft_obj, dict):
+                for dk, dv in draft_obj.items():
+                    if dv not in ("", None):
+                        result[dk] = dv
+        if isinstance(case_data.get("output_contract"), dict):
+            for ck in case_data["output_contract"]:
+                if ck in prev and prev[ck] not in ("", [], {}, None) and result.get(ck) in ("", [], {}, None):
+                    result[ck] = prev[ck]
         res_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        _export_editable_deliverables(
+            args.output_dir, result.get("synced_manuscript", ""), result.get("synced_bibliography", []),
+            result.get("formatted_bibliography", []), src_paths, style,
+        )
         print(f"Synced {len(result['synced_bibliography'])} refs -> {res_path}")
         return 0
 
-    base_dir = args.case_json.parent if args.case_json else Path(".")
-    ms_text = str(case_data.get("manuscript", "") or "")
-    bib_text = str(case_data.get("bibliography", "") or "")
+    ms_text = str(case_data.get("manuscript") or case_data.get("text") or "")
+    bib_text = str(case_data.get("bibliography") or "")
     sources: list[str] = []
     io_anomalies: list[dict[str, str]] = []
 
     ms_path: Path | None = args.manuscript
+    bib_paths: list[Path] = list(args.bib) if args.bib else []
+
     if ms_path is None:
-        for k in ("manuscript_path", "input_path", "text_path", "file_path", "draft_path"):
+        for k in (
+            "manuscript_path", "manuscript_file", "input_path", "text_path",
+            "file_path", "source_file", "paper_path", "tex_path", "document_path", "draft_path",
+        ):
             v = case_data.get(k)
             if isinstance(v, str) and v.strip():
                 cand = Path(v.strip())
@@ -590,6 +742,46 @@ def main() -> int:
                 if cand.is_file():
                     ms_path = cand
                     break
+
+    if not bib_paths:
+        for k in ("bib_path", "bib_file", "references_path", "bibliography_path"):
+            v = case_data.get(k)
+            if isinstance(v, str) and v.strip():
+                cand = Path(v.strip())
+                bib_paths.append(cand if cand.is_absolute() else (base_dir / cand))
+        for lk in ("bib_paths", "references_files"):
+            raw_list = case_data.get(lk)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    cand = Path(str(item).strip())
+                    bib_paths.append(cand if cand.is_absolute() else (base_dir / cand))
+
+    # Auto-classify generic files / inputs / materials list
+    for gk in ("files", "inputs", "materials"):
+        gval = case_data.get(gk)
+        if isinstance(gval, list):
+            for item in gval:
+                cand = Path(str(item).strip())
+                cand = cand if cand.is_absolute() else (base_dir / cand)
+                if not cand.is_file():
+                    continue
+                ext = cand.suffix.lower()
+                if ext in (".bib", ".ris", ".enw"):
+                    if cand not in bib_paths:
+                        bib_paths.append(cand)
+                elif ext == ".json" and cand.name.lower() not in {"case.json", "result.json"}:
+                    ctxt, _ = read_text_robust(cand)
+                    if _looks_like_csl_json(ctxt) and cand not in bib_paths:
+                        bib_paths.append(cand)
+                elif ext == ".txt":
+                    ttxt, _ = read_text_robust(cand)
+                    if _looks_like_bib_export(ttxt):
+                        if cand not in bib_paths:
+                            bib_paths.append(cand)
+                    elif ms_path is None:
+                        ms_path = cand
+                elif ext in (".md", ".tex", ".docx") and ms_path is None:
+                    ms_path = cand
 
     if ms_path and ms_path.is_file():
         ms_text, anom = read_text_robust(ms_path)
@@ -610,21 +802,6 @@ def main() -> int:
             if ms_text:
                 break
 
-    bib_paths: list[Path] = []
-    if args.bib:
-        bib_paths.extend(args.bib)
-    else:
-        for k in ("bib_path", "references_path", "bibliography_path"):
-            v = case_data.get(k)
-            if isinstance(v, str) and v.strip():
-                cand = Path(v.strip())
-                bib_paths.append(cand if cand.is_absolute() else (base_dir / cand))
-        raw_list = case_data.get("bib_paths")
-        if isinstance(raw_list, list):
-            for item in raw_list:
-                cand = Path(str(item).strip())
-                bib_paths.append(cand if cand.is_absolute() else (base_dir / cand))
-
     bib_chunks: list[str] = []
     if bib_paths:
         for bpath in bib_paths:
@@ -638,7 +815,7 @@ def main() -> int:
             io_anomalies.extend(anom)
             bib_chunks.append(btxt)
             sources.append(str(bpath))
-    elif not bib_text and base_dir.is_dir():
+    elif not bib_text and not case_data.get("references") and base_dir.is_dir():
         for ext in ("*.bib", "*.ris", "*.enw"):
             for p in sorted(base_dir.glob(ext)):
                 btxt, anom = read_text_robust(p)
@@ -663,7 +840,6 @@ def main() -> int:
                 sources.append(str(p))
 
     if bib_chunks:
-        # Parse each chunk independently so JSON arrays in multiple CSL files do not concatenate awkwardly
         all_entries: list[dict[str, Any]] = []
         for chunk in bib_chunks:
             ents, pdiags = _parse_bibliography_blob(chunk)
@@ -673,6 +849,8 @@ def main() -> int:
     elif bib_text:
         all_entries, pdiags = _parse_bibliography_blob(bib_text)
         io_anomalies.extend(pdiags)
+    elif case_data.get("references"):
+        all_entries, bib_text = _parse_inline_references_field(case_data["references"])
     else:
         all_entries = []
 
@@ -694,9 +872,13 @@ def main() -> int:
     snapshot_src = bib_text or ref_block or ms_text
     result = _run_pipeline(
         case_data, ms_text, all_entries, snapshot_src, style, do_renumber,
-        sources, io_anomalies, args.work_dir,
+        sources, io_anomalies, args.work_dir, finalize=args.finalize,
     )
     (args.output_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    _export_editable_deliverables(
+        args.output_dir, result.get("synced_manuscript", ""), result.get("synced_bibliography", []),
+        result.get("formatted_bibliography", []), sources, style,
+    )
     print(f"Processed {len(result['synced_bibliography'])} refs -> {args.output_dir / 'result.json'}")
     return 0
 

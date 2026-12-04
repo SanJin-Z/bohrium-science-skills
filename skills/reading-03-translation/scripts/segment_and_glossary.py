@@ -923,12 +923,97 @@ def extract_glossary_candidates(segments: list[dict[str, Any]]) -> list[dict[str
     return entries[:60]
 
 
+def _normalize_contract_dict(raw_contract: Any) -> dict[str, Any]:
+    if isinstance(raw_contract, dict):
+        fields = raw_contract.get("fields")
+        if isinstance(fields, list) and len(raw_contract) <= 2:
+            out: dict[str, Any] = {}
+            for item in fields:
+                if isinstance(item, str) and item.strip():
+                    out[item.strip()] = ""
+                elif isinstance(item, dict):
+                    k = item.get("name") or item.get("key") or item.get("field")
+                    if isinstance(k, str) and k.strip():
+                        out[k.strip()] = ""
+            if out:
+                return out
+        return raw_contract
+    if isinstance(raw_contract, list):
+        out = {}
+        for item in raw_contract:
+            if isinstance(item, str) and item.strip():
+                out[item.strip()] = ""
+            elif isinstance(item, dict):
+                k = item.get("name") or item.get("key") or item.get("field")
+                if isinstance(k, str) and k.strip():
+                    out[k.strip()] = ""
+        return out
+    return {}
+
+
+def _write_translation_plan_md(
+    work_dir: Path,
+    case_data: dict[str, Any],
+    pages: list[dict[str, Any]],
+    segments: list[dict[str, Any]],
+    glossary: list[dict[str, Any]],
+    uncertainty: list[dict[str, Any]],
+) -> None:
+    ckeys = list(_normalize_contract_dict(case_data.get("output_contract")).keys())
+    secs = list(dict.fromkeys(str(s.get("section", "")) for s in segments if s.get("section")))
+    lines = [
+        "# Translation Plan & Glossary Digest",
+        f"- **Pages:** {len(pages)} | **Segments:** {len(segments)} | **Glossary Candidates:** {len(glossary)} | **Uncertainty Flags:** {len(uncertainty)}",
+        f"- **Declared `output_contract` keys:** `{ckeys}`",
+        f"- **Sections ({len(secs)}):** {secs[:12]}",
+    ]
+    if glossary:
+        lines.append("- **Top Glossary Candidates (lock in `/app/work/glossary_locked.json`):**")
+        for g in glossary[:12]:
+            lines.append(f"  - `{g.get('term')}` ({g.get('acronym') or '-'}) p.{g.get('first_page')} count={g.get('count')}")
+    (work_dir / "translation_plan.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _export_bilingual_files(output_dir: Path, result: dict[str, Any]) -> None:
+    pairs = result.get("bilingual_pairs") if isinstance(result.get("bilingual_pairs"), list) else []
+    glossary = result.get("glossary") if isinstance(result.get("glossary"), list) else []
+    (output_dir / "glossary.json").write_text(json.dumps(glossary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if not pairs:
+        return
+    bi_lines = ["# Bilingual Aligned Translation", "", "| seg_id | page | section | source_text | target_text | basis |", "|---|---|---|---|---|---|"]
+    tr_lines = ["# Translated Document", ""]
+    last_sec = ""
+    for p in pairs:
+        if not isinstance(p, dict):
+            continue
+        sid = str(p.get("seg_id", ""))
+        pg = str(p.get("page_range") or p.get("page") or "")
+        sec = str(p.get("section", ""))
+        src = str(p.get("source_text", "")).replace("|", "\\|").replace("\n", " ")
+        tgt_raw = str(p.get("target_text") or "").strip()
+        tgt = tgt_raw.replace("|", "\\|").replace("\n", " ")
+        basis = str(p.get("translation_basis", "")).replace("|", "\\|")
+        bi_lines.append(f"| {sid} | {pg} | {sec} | {src} | {tgt} | {basis} |")
+        if tgt_raw:
+            if sec and sec != last_sec:
+                tr_lines.append(f"\n## {sec}\n")
+                last_sec = sec
+            tr_lines.append(f"[[{sid} p.{pg}]] {tgt_raw}\n")
+    (output_dir / "bilingual.md").write_text("\n".join(bi_lines) + "\n", encoding="utf-8")
+    (output_dir / "translated.md").write_text("\n".join(tr_lines).strip() + "\n", encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Segment paper and extract translation glossary/invariants.")
+    parser.add_argument("--mode", choices=("prepare", "export"), default="prepare")
     parser.add_argument("--case-json", type=Path, default=Path("/input/case.json"))
     parser.add_argument("--input", type=Path, default=None, help="Optional explicit PDF/text source")
+    parser.add_argument("--glossary", type=Path, default=None, help="Optional locked glossary JSON during export.")
+    parser.add_argument("--draft", type=Path, default=None, help="Optional JSON of custom output_contract values.")
+    parser.add_argument("--status", choices=("completed", "partial"), default=None)
     parser.add_argument("--work-dir", type=Path, default=Path("/app/work"))
     parser.add_argument("--output-dir", type=Path, default=Path("/app/output"))
+    parser.add_argument("--result", type=Path, default=None)
     args = parser.parse_args()
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -937,6 +1022,47 @@ def main() -> int:
     case_data: dict[str, Any] = {}
     if args.case_json.is_file():
         case_data = json.loads(args.case_json.read_text(encoding="utf-8"))
+
+    if args.mode == "export":
+        res_path = args.result or (args.output_dir / "result.json")
+        if not res_path.is_file():
+            print(json.dumps({"ok": False, "error": f"Missing result.json: {res_path}"}))
+            return 1
+        result = json.loads(res_path.read_text(encoding="utf-8"))
+        gloss_path = args.glossary or (args.work_dir / "glossary_locked.json")
+        if gloss_path.is_file():
+            result["glossary"] = json.loads(gloss_path.read_text(encoding="utf-8"))
+        if args.draft and args.draft.is_file():
+            draft_obj = json.loads(args.draft.read_text(encoding="utf-8"))
+            if isinstance(draft_obj, dict):
+                for dk, dv in draft_obj.items():
+                    if dv not in ("", None):
+                        result[dk] = dv
+        contract = _normalize_contract_dict(case_data.get("output_contract"))
+        pairs = result.get("bilingual_pairs") or []
+        tr_joined = "\n\n".join(str(p.get("target_text") or "").strip() for p in pairs if isinstance(p, dict) and str(p.get("target_text") or "").strip())
+        for alias_k in ("translations", "translated_segments"):
+            if alias_k in contract and not result.get(alias_k) and pairs:
+                result[alias_k] = pairs
+        for alias_t in ("translated_text", "translation", "target_text"):
+            if alias_t in contract and not str(result.get(alias_t) or "").strip() and tr_joined:
+                result[alias_t] = tr_joined
+        if args.status:
+            result["status"] = args.status
+        elif result.get("status") == "in_progress":
+            has_untrans = any(not str(p.get("target_text") or "").strip() or str(p.get("target_text") or "").strip().startswith("[UNTRANSLATED") for p in pairs if isinstance(p, dict))
+            result["status"] = "partial" if has_untrans else "completed"
+        records = result.get("change_records") if isinstance(result.get("change_records"), list) else []
+        records.append({
+            "step": "export_bilingual",
+            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "summary": f"Exported {len(pairs)} bilingual pairs (status={result.get('status')}).",
+        })
+        result["change_records"] = records
+        res_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        _export_bilingual_files(args.output_dir, result)
+        print(f"Exported bilingual deliverables ({len(pairs)} pairs, status={result.get('status')}) -> {res_path}")
+        return 0
 
     sources = _find_source_files(case_data, args.case_json.parent if args.case_json else Path("."), args.input)
     if not sources:
@@ -958,13 +1084,13 @@ def main() -> int:
 
     (args.work_dir / "segments.json").write_text(json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
     (args.work_dir / "glossary_draft.json").write_text(json.dumps(glossary, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_translation_plan_md(args.work_dir, case_data, pages, segments, glossary, uncertainty)
 
     # Preserve all output_contract keys
     result: dict[str, Any] = {}
-    contract = case_data.get("output_contract")
-    if isinstance(contract, dict):
-        for k, v in contract.items():
-            result[k] = {} if isinstance(v, dict) else ([] if isinstance(v, list) else "")
+    contract = _normalize_contract_dict(case_data.get("output_contract"))
+    for k, v in contract.items():
+        result[k] = {} if isinstance(v, dict) else ([] if isinstance(v, list) else "")
 
     result["case_id"] = case_data.get("case_id", result.get("case_id", ""))
     # This is an intermediate draft, never a valid final deliverable.  The
